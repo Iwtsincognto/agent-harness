@@ -1,0 +1,33 @@
+spring:
+  application:
+    name: telegram-bot
+  rabbitmq:
+    host: ${RABBITMQ_HOST:localhost}
+    port: ${RABBITMQ_PORT:5672}
+    username: ${RABBITMQ_USER:guest}
+    password: ${RABBITMQ_PASSWORD:guest}
+    publisher-confirm-type: correlated
+    listener:
+      simple:
+        prefetch: 10
+        default-requeue-rejected: false
+        retry:
+          enabled: true
+          max-attempts: 3
+          initial-interval: 1s
+
+bot:
+  rabbit:
+    tasks-queue: agent.tasks
+    tasks-dlq: agent.tasks.dlq
+    replies-exchange: replies
+    replies-telegram-queue: replies.telegram
+
+logging:
+  structured:
+    format:
+      console: logstash
+
+telegram:
+  bot:
+    token: ${TELEGRAM_BOT_TOKEN}
