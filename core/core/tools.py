@@ -69,7 +69,7 @@ class ToolRegistry:
                 result = await result
         except ToolError as error:
             return f"error: {error}"
-        except TypeError as error:
+        except (TypeError, ValueError) as error:
             return f"error: bad arguments for '{name}': {error}"
         except OSError as error:
             return f"error: os error in '{name}': {error}"

@@ -172,3 +172,56 @@ def test_tool_registry_async_and_truncation():
 
     bad_args = asyncio.run(registry.execute("echo", '["not", "dict"]'))
     assert bad_args.startswith("error: arguments for 'echo' must be a json object")
+
+    bad_kw = asyncio.run(registry.execute("echo", '{"unknown": 1}'))
+    assert bad_kw.startswith("error: bad arguments")
+    assert bool(registry) is True
+
+
+def test_fs_edge_cases(tmp_path):
+    ws = Workspace(tmp_path)
+    (tmp_path / "empty.txt").write_text("", encoding="utf-8")
+    (tmp_path / "bin.dat").write_bytes(b"\xff\xfe\x00\x01")
+    (tmp_path / "dir").mkdir()
+
+    assert ws.read_file("empty.txt") == "(empty file)"
+
+    with pytest.raises(ToolError, match="not a file"):
+        ws.read_file("dir")
+    with pytest.raises(ToolError, match="utf-8"):
+        ws.read_file("bin.dat")
+    with pytest.raises(ToolError, match="cannot overwrite directory"):
+        ws.write_file("dir", "nope")
+    with pytest.raises(ToolError, match="old_text must not be empty"):
+        ws.edit_file("empty.txt", "", "x")
+    with pytest.raises(ToolError, match="not found"):
+        ws.edit_file("empty.txt", "missing", "x")
+    with pytest.raises(ToolError, match="not a directory"):
+        ws.list_dir("empty.txt")
+
+    ws.write_file("many.txt", "\n".join(f"L{i}" for i in range(1, 6)))
+    with pytest.raises(ToolError, match="exceeds file length"):
+        ws.read_file("many.txt", start_line=10)
+
+    for i in range(5):
+        ws.write_file(f"dir/f{i}.txt", "x")
+    truncated = ws.list_dir("dir", max_entries=2)
+    assert "truncated at 2 entries" in truncated
+
+
+def test_tool_registry_catches_value_error_and_os_error():
+    registry = ToolRegistry()
+
+    def bad_val(n: str) -> str:
+        return str(int(n))
+
+    def boom_os() -> str:
+        raise OSError("disk full")
+
+    registry.register(Tool("bad_val", "d", {}, bad_val))
+    registry.register(Tool("boom_os", "d", {}, boom_os))
+
+    assert asyncio.run(registry.execute("bad_val", '{"n": "abc"}')).startswith(
+        "error: bad arguments"
+    )
+    assert asyncio.run(registry.execute("boom_os", "{}")).startswith("error: os error")

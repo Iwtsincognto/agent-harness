@@ -82,12 +82,20 @@ def _parse_response(data: dict) -> LLMResponse:
 
 
 class Gateway:
-    def __init__(self, base_url: str, api_key: str, model: str, timeout: float = 120.0):
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        model: str,
+        timeout: float = 120.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ):
         self._model = model
         self._client = httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
             timeout=timeout,
             headers={"Authorization": f"Bearer {api_key}"},
+            transport=transport,
         )
 
     async def chat(self, messages: list[dict], tools: list[dict] | None = None) -> LLMResponse:
@@ -100,7 +108,11 @@ class Gateway:
             raise GatewayError(f"llm gateway is unreachable: {error}") from error
         if response.status_code != 200:
             raise GatewayError(f"llm gateway returned {response.status_code}: {response.text[:200]}")
-        return _parse_response(response.json())
+        try:
+            data = response.json()
+        except ValueError as error:
+            raise GatewayError(f"llm gateway returned invalid json: {response.text[:200]}") from error
+        return _parse_response(data)
 
     async def aclose(self) -> None:
         await self._client.aclose()

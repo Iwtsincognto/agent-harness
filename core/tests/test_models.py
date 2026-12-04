@@ -86,3 +86,31 @@ def test_reply_rejects_unknown_type():
             text="x",
             created_at=reply.created_at,
         )
+
+
+def test_task_rejects_non_object_and_bad_types():
+    with pytest.raises(TypeError, match="object"):
+        Task.from_json("[]")
+    with pytest.raises(ValueError, match="empty"):
+        Task.from_json(json.dumps(dict(TASK, text="")))
+    with pytest.raises(TypeError, match="user_id"):
+        Task.from_json(json.dumps(dict(TASK, user_id=True)))
+    with pytest.raises(TypeError, match="user_id"):
+        Task.from_json(json.dumps(dict(TASK, user_id="123")))
+    with pytest.raises(TypeError, match="created_at"):
+        Task.from_json(json.dumps(dict(TASK, created_at=12345)))
+
+
+def test_reply_rejects_unknown_origin():
+    task = Task.from_json(json.dumps(TASK))
+    reply = Reply.answer(task, "x")
+    with pytest.raises(ValueError, match="origin"):
+        Reply(
+            reply_id=reply.reply_id,
+            task_id=task.task_id,
+            user_id=123,
+            origin="discord",
+            type="answer",
+            text="x",
+            created_at=reply.created_at,
+        )

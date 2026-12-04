@@ -67,7 +67,7 @@ class Bus:
     async def _on_task(self, handler: TaskHandler, message: aio_pika.IncomingMessage) -> None:
         try:
             task = Task.from_json(message.body)
-        except ValueError as error:
+        except (ValueError, TypeError) as error:
             log.error("dropping malformed task: %s", error)
             await message.ack()
             return

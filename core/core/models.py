@@ -29,6 +29,8 @@ class Task:
     @classmethod
     def from_json(cls, raw: bytes | str) -> "Task":
         data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise TypeError("task payload must be a json object")
         if data.get("v") != CONTRACT_VERSION:
             raise ValueError(f"unsupported contract version: {data.get('v')}")
         for field in ("task_id", "user_id", "source", "text", "created_at"):
@@ -36,11 +38,18 @@ class Task:
                 raise ValueError(f"task is missing field {field}")
         if data["source"] not in SOURCES:
             raise ValueError(f"unknown source: {data['source']}")
-        if not data["text"]:
+        if not isinstance(data["text"], str) or not data["text"]:
             raise ValueError("task text is empty")
+        raw_user_id = data["user_id"]
+        if isinstance(raw_user_id, bool) or not isinstance(raw_user_id, int):
+            raise TypeError("task user_id must be an integer")
+        if not isinstance(data["task_id"], str) or not data["task_id"]:
+            raise ValueError("task_id must be a non-empty string")
+        if not isinstance(data["created_at"], str):
+            raise TypeError("task created_at must be an ISO string")
         return cls(
             task_id=data["task_id"],
-            user_id=int(data["user_id"]),
+            user_id=raw_user_id,
             source=data["source"],
             text=data["text"],
             created_at=datetime.fromisoformat(data["created_at"]),

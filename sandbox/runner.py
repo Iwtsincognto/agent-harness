@@ -1,5 +1,6 @@
 import hmac
 import json
+import math
 import os
 import platform
 import shutil
@@ -74,6 +75,9 @@ def execute_command(
     if not isinstance(command, str) or not command.strip():
         raise ValueError("command must be a non-empty string")
 
+    if cwd is not None and not isinstance(cwd, str):
+        raise ValueError("cwd must be a string")
+
     root = (workspace or WORKSPACE_DIR).resolve()
     target_cwd = root if not cwd or not cwd.strip() else (root / cwd).resolve()
     if not target_cwd.is_relative_to(root):
@@ -81,7 +85,10 @@ def execute_command(
     if not target_cwd.is_dir():
         raise ValueError(f"cwd is not a directory: {cwd}")
 
-    clamped_timeout = max(0.5, min(MAX_TIMEOUT, float(timeout)))
+    parsed_timeout = float(timeout)
+    if not math.isfinite(parsed_timeout):
+        raise ValueError("timeout must be a finite number")
+    clamped_timeout = max(0.5, min(MAX_TIMEOUT, parsed_timeout))
 
     proc = subprocess.Popen(
         _shell_argv(command),
@@ -176,7 +183,11 @@ class SandboxHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
             return
 
-        length = int(self.headers.get("Content-Length", "0"))
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid content-length"})
+            return
         if length <= 0 or length > MAX_REQUEST_BYTES:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid request size"})
             return

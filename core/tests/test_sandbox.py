@@ -206,3 +206,112 @@ def test_agent_executes_shell_and_system_info(tmp_path):
     assert '"mode": "local"' in tool_outputs[0]
     assert "exit_code: 0" in tool_outputs[1]
     assert "hi" in tool_outputs[1]
+
+
+def test_exec_result_format_variants():
+    assert "no output" in ExecResult(0, "", "").format()
+    timed = ExecResult(-1, "out", "err", timed_out=True).format()
+    assert "(timed out)" in timed
+    assert "stdout:\nout" in timed
+    assert "stderr:\nerr" in timed
+
+
+def test_sandbox_client_network_and_plain_error():
+    def broken(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("down")
+
+    def plain_500(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text="internal failure")
+
+    async def scenario():
+        c1 = SandboxClient("http://sandbox:8090", transport=httpx.MockTransport(broken))
+        try:
+            with pytest.raises(ToolError, match="unreachable"):
+                await c1.run("echo 1")
+            with pytest.raises(ToolError, match="unreachable"):
+                await c1.info()
+        finally:
+            await c1.aclose()
+
+        c2 = SandboxClient("http://sandbox:8090", transport=httpx.MockTransport(plain_500))
+        try:
+            with pytest.raises(ToolError, match="internal failure"):
+                await c2.run("echo 1")
+            with pytest.raises(ToolError, match="internal failure"):
+                await c2.info()
+        finally:
+            await c2.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_sandbox_http_server_end_to_end(tmp_path, monkeypatch):
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    runner = _load_runner_module()
+    monkeypatch.setattr(runner, "WORKSPACE_DIR", tmp_path.resolve())
+    monkeypatch.setattr(runner, "AUTH_TOKEN", "s3cr3t")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), runner.SandboxHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+
+    try:
+        with httpx.Client(base_url=base) as client:
+            health = client.get("/health")
+            assert health.status_code == 200
+            assert health.json() == {"status": "ok"}
+
+            assert client.get("/info").status_code == 401
+            info = client.get("/info", headers={"X-Sandbox-Token": "s3cr3t"})
+            assert info.status_code == 200
+            assert info.json()["mode"] == "sandbox"
+
+            assert client.get("/unknown").status_code == 404
+            assert client.post("/unknown").status_code == 404
+
+            assert client.post("/exec", json={"command": "echo 1"}).status_code == 401
+
+            bad_json = client.post(
+                "/exec",
+                content=b"{not-json",
+                headers={"X-Sandbox-Token": "s3cr3t"},
+            )
+            assert bad_json.status_code == 400
+
+            non_obj = client.post(
+                "/exec",
+                content=b"[]",
+                headers={"X-Sandbox-Token": "s3cr3t"},
+            )
+            assert non_obj.status_code == 400
+
+            escape = client.post(
+                "/exec",
+                json={"command": "pwd", "cwd": ".."},
+                headers={"X-Sandbox-Token": "s3cr3t"},
+            )
+            assert escape.status_code == 400
+
+            nan_timeout = client.post(
+                "/exec",
+                json={"command": "echo 1", "timeout": "nan"},
+                headers={"X-Sandbox-Token": "s3cr3t"},
+            )
+            assert nan_timeout.status_code == 400
+
+            ok = client.post(
+                "/exec",
+                json={"command": "echo sandbox_ok"},
+                headers={"X-Sandbox-Token": "s3cr3t"},
+            )
+            assert ok.status_code == 200
+            assert ok.json()["exit_code"] == 0
+            assert "sandbox_ok" in ok.json()["stdout"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
