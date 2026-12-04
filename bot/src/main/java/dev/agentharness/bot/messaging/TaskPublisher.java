@@ -10,6 +10,7 @@ import org.springframework.amqp.core.MessageProperties;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.stereotype.Component;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.UUID;
 
@@ -30,10 +31,14 @@ public class TaskPublisher {
         this.props = props;
     }
 
-    public UUID publish(long userId, String text) {
+    /**
+     * Публикует задачу в очередь и ждёт подтверждения брокера.
+     * Заголовок traceparent добавит Java-агент OpenTelemetry.
+     */
+    public UUID publish(long userId, String text, int updateId) {
         TaskMessage task = new TaskMessage(
                 TaskMessage.VERSION,
-                UUID.randomUUID(),
+                taskIdFor(updateId),
                 userId,
                 TaskOrigin.TELEGRAM,
                 text,
@@ -47,13 +52,21 @@ public class TaskPublisher {
                 .setDeliveryMode(MessageDeliveryMode.PERSISTENT)
                 .build();
 
-        // Default exchange routes by queue name
+        // Default exchange маршрутизирует по имени очереди
         rabbitTemplate.invoke(ops -> {
             ops.send("", props.tasksQueue(), message);
             ops.waitForConfirmsOrDie(CONFIRM_TIMEOUT_MS);
             return null;
         });
         return task.taskId();
+    }
+
+    /**
+     * Детерминированный id: повторная доставка того же update из Telegram
+     * даст тот же task_id, и ядро отсечёт дубль.
+     */
+    static UUID taskIdFor(int updateId) {
+        return UUID.nameUUIDFromBytes(("telegram-update:" + updateId).getBytes(StandardCharsets.UTF_8));
     }
 
     private byte[] toJson(TaskMessage task) {

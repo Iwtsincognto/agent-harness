@@ -16,20 +16,112 @@ services:
       timeout: 5s
       retries: 10
 
+  jaeger:
+    image: jaegertracing/jaeger:2.20.0
+    ports:
+      # Jaeger UI
+      - "127.0.0.1:16686:16686"
+    networks:
+      - backend
+
+  loki:
+    image: grafana/loki:3.6.0
+    user: "0"
+    volumes:
+      - loki-data:/loki
+    networks:
+      - backend
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:13.3.1
+    ports:
+      # Grafana UI
+      - "127.0.0.1:3000:3000"
+    configs:
+      - source: grafana-datasources
+        target: /etc/grafana/provisioning/datasources/datasources.yaml
+    volumes:
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - loki
+      - jaeger
+    networks:
+      - backend
+
+  otel-collector:
+    image: otel/opentelemetry-collector:0.157.0
+    configs:
+      - source: otel-collector
+        target: /etc/otelcol/config.yaml
+    depends_on:
+      - jaeger
+      - loki
+    networks:
+      - backend
+
   telegram-bot:
     build: ./bot
     depends_on:
       rabbitmq:
         condition: service_healthy
+      otel-collector:
+        condition: service_started
     environment:
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_USER: ${RABBITMQ_USER}
       RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD}
+      OTEL_SERVICE_NAME: telegram-bot
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_LOGS_EXPORTER: otlp
+      OTEL_METRICS_EXPORTER: none
     networks:
       - backend
     restart: unless-stopped
 
+configs:
+  otel-collector:
+    content: |
+      receivers:
+        otlp:
+          protocols:
+            http:
+              endpoint: 0.0.0.0:4318
+      exporters:
+        otlp/jaeger:
+          endpoint: jaeger:4317
+          tls:
+            insecure: true
+        otlphttp/loki:
+          endpoint: http://loki:3100/otlp
+      service:
+        pipelines:
+          traces:
+            receivers: [otlp]
+            exporters: [otlp/jaeger]
+          logs:
+            receivers: [otlp]
+            exporters: [otlphttp/loki]
+
+  grafana-datasources:
+    content: |
+      apiVersion: 1
+      datasources:
+        - name: Loki
+          type: loki
+          access: proxy
+          url: http://loki:3100
+          isDefault: true
+        - name: Jaeger
+          type: jaeger
+          access: proxy
+          url: http://jaeger:16686
+
 networks:
   # контейнер с песочницей в эту сеть НЕ ПОМЕЩАЕМ!
   backend:
+
+volumes:
+  grafana-data:
+  loki-data:
