@@ -57,6 +57,14 @@ def test_workspace_blocks_path_escape(tmp_path):
     with pytest.raises(ToolError, match="escapes workspace"):
         ws.read_file("link.txt")
 
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "leak.txt").write_text("hidden", encoding="utf-8")
+    (ws.root / "dir_link").symlink_to(outside_dir)
+    tree = ws.list_dir(".", max_depth=3)
+    assert "dir_link" not in tree
+    assert "leak.txt" not in tree
+
 
 def test_list_dir_hierarchy_and_ignores(tmp_path):
     (tmp_path / ".git").mkdir()
@@ -225,3 +233,20 @@ def test_tool_registry_catches_value_error_and_os_error():
         "error: bad arguments"
     )
     assert asyncio.run(registry.execute("boom_os", "{}")).startswith("error: os error")
+
+
+def test_workspace_enforces_max_file_bytes(tmp_path):
+    ws = Workspace(tmp_path, max_file_bytes=32)
+
+    with pytest.raises(ToolError, match="too large"):
+        ws.write_file("big.txt", "a" * 64)
+
+    (tmp_path / "huge.txt").write_text("x" * 64, encoding="utf-8")
+    with pytest.raises(ToolError, match="too large"):
+        ws.read_file("huge.txt")
+    with pytest.raises(ToolError, match="too large"):
+        ws.edit_file("huge.txt", "x", "y")
+
+    ws.write_file("grow.txt", "hello world")
+    with pytest.raises(ToolError, match="too large"):
+        ws.edit_file("grow.txt", "hello", "b" * 40)

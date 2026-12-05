@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 import os
 import platform
 import shutil
@@ -128,6 +129,8 @@ class LocalShell:
         self._shell_name, self._shell_argv = detect_shell()
 
     def _resolve_cwd(self, rel_cwd: str) -> Path:
+        if rel_cwd is not None and not isinstance(rel_cwd, str):
+            raise ToolError("cwd must be a string")
         target = self._root if not rel_cwd or not rel_cwd.strip() else (self._root / rel_cwd).resolve()
         if not target.is_relative_to(self._root):
             raise ToolError(f"cwd escapes workspace: {rel_cwd}")
@@ -138,10 +141,13 @@ class LocalShell:
     async def run(
         self, command: str, cwd: str = ".", timeout: float = DEFAULT_SHELL_TIMEOUT
     ) -> ExecResult:
-        if not command or not command.strip():
+        if not isinstance(command, str) or not command.strip():
             raise ToolError("command must not be empty")
         target_cwd = self._resolve_cwd(cwd)
-        clamped_timeout = max(0.5, min(self._max_timeout, float(timeout)))
+        parsed_timeout = float(timeout)
+        if not math.isfinite(parsed_timeout):
+            raise ToolError("timeout must be a finite number")
+        clamped_timeout = max(0.5, min(self._max_timeout, parsed_timeout))
 
         popen_kwargs: dict = {
             "cwd": str(target_cwd),
@@ -212,9 +218,14 @@ class SandboxClient:
     async def run(
         self, command: str, cwd: str = ".", timeout: float = DEFAULT_SHELL_TIMEOUT
     ) -> ExecResult:
-        if not command or not command.strip():
+        if not isinstance(command, str) or not command.strip():
             raise ToolError("command must not be empty")
-        clamped_timeout = max(0.5, min(self._max_timeout, float(timeout)))
+        if cwd is not None and not isinstance(cwd, str):
+            raise ToolError("cwd must be a string")
+        parsed_timeout = float(timeout)
+        if not math.isfinite(parsed_timeout):
+            raise ToolError("timeout must be a finite number")
+        clamped_timeout = max(0.5, min(self._max_timeout, parsed_timeout))
         try:
             response = await self._client.post(
                 "/exec",
@@ -228,13 +239,16 @@ class SandboxClient:
             detail = _extract_error(response)
             raise ToolError(f"sandbox returned {response.status_code}: {detail}")
 
-        data = response.json()
-        return ExecResult(
-            exit_code=int(data["exit_code"]),
-            stdout=str(data.get("stdout", "")),
-            stderr=str(data.get("stderr", "")),
-            timed_out=bool(data.get("timed_out", False)),
-        )
+        try:
+            data = response.json()
+            return ExecResult(
+                exit_code=int(data["exit_code"]),
+                stdout=str(data.get("stdout", "")),
+                stderr=str(data.get("stderr", "")),
+                timed_out=bool(data.get("timed_out", False)),
+            )
+        except (ValueError, KeyError, TypeError) as error:
+            raise ToolError(f"invalid sandbox response: {response.text[:200]}") from error
 
     async def info(self) -> dict:
         try:
@@ -244,7 +258,13 @@ class SandboxClient:
         if response.status_code != 200:
             detail = _extract_error(response)
             raise ToolError(f"sandbox returned {response.status_code}: {detail}")
-        return response.json()
+        try:
+            data = response.json()
+        except ValueError as error:
+            raise ToolError(f"invalid sandbox info response: {response.text[:200]}") from error
+        if not isinstance(data, dict):
+            raise ToolError("invalid sandbox info response: expected object")
+        return data
 
     async def aclose(self) -> None:
         await self._client.aclose()

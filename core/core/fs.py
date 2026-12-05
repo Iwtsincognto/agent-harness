@@ -25,15 +25,22 @@ IGNORED_DIRS = frozenset(
 DEFAULT_MAX_READ_LINES = 400
 DEFAULT_TREE_DEPTH = 3
 DEFAULT_TREE_ENTRIES = 200
+DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024
 
 
 class Workspace:
-    def __init__(self, root: Path | str, extra_skill_dirs: Sequence[Path | str] = ()):
+    def __init__(
+        self,
+        root: Path | str,
+        extra_skill_dirs: Sequence[Path | str] = (),
+        max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    ):
         self.root = Path(root).resolve()
         self.extra_skill_dirs = tuple(Path(d).resolve() for d in extra_skill_dirs)
+        self.max_file_bytes = max_file_bytes
 
     def resolve(self, rel_path: str) -> Path:
-        if not rel_path or not rel_path.strip():
+        if not isinstance(rel_path, str) or not rel_path.strip():
             raise ToolError("path must not be empty")
         candidate = (self.root / rel_path).resolve()
         if not candidate.is_relative_to(self.root):
@@ -84,6 +91,11 @@ class Workspace:
             raise ToolError(f"file not found: {path}")
         if not resolved.is_file():
             raise ToolError(f"not a file: {path}")
+        size = resolved.stat().st_size
+        if size > self.max_file_bytes:
+            raise ToolError(
+                f"file too large ({size} bytes, limit {self.max_file_bytes} bytes): {path}"
+            )
 
         try:
             content = resolved.read_text(encoding="utf-8")
@@ -114,13 +126,20 @@ class Workspace:
         return output
 
     def write_file(self, path: str, content: str) -> str:
+        if not isinstance(content, str):
+            raise ToolError("content must be a string")
+        raw_bytes = len(content.encode("utf-8"))
+        if raw_bytes > self.max_file_bytes:
+            raise ToolError(
+                f"content too large ({raw_bytes} bytes, limit {self.max_file_bytes} bytes)"
+            )
         resolved = self.resolve(path)
         if resolved.exists() and resolved.is_dir():
             raise ToolError(f"cannot overwrite directory: {path}")
         resolved.parent.mkdir(parents=True, exist_ok=True)
         resolved.write_text(content, encoding="utf-8")
         line_count = len(content.splitlines())
-        return f"wrote {path} ({line_count} lines, {len(content.encode('utf-8'))} bytes)"
+        return f"wrote {path} ({line_count} lines, {raw_bytes} bytes)"
 
     def edit_file(
         self,
@@ -129,11 +148,18 @@ class Workspace:
         new_text: str,
         replace_all: bool = False,
     ) -> str:
-        if not old_text:
+        if not isinstance(old_text, str) or not old_text:
             raise ToolError("old_text must not be empty")
+        if not isinstance(new_text, str):
+            raise ToolError("new_text must be a string")
         resolved = self.resolve(path)
         if not resolved.is_file():
             raise ToolError(f"file not found: {path}")
+        size = resolved.stat().st_size
+        if size > self.max_file_bytes:
+            raise ToolError(
+                f"file too large ({size} bytes, limit {self.max_file_bytes} bytes): {path}"
+            )
 
         try:
             content = resolved.read_text(encoding="utf-8")
@@ -152,6 +178,11 @@ class Workspace:
         updated = content.replace(old_text, new_text) if replace_all else content.replace(
             old_text, new_text, 1
         )
+        updated_bytes = len(updated.encode("utf-8"))
+        if updated_bytes > self.max_file_bytes:
+            raise ToolError(
+                f"edited file too large ({updated_bytes} bytes, limit {self.max_file_bytes} bytes)"
+            )
         resolved.write_text(updated, encoding="utf-8")
         replaced = count if replace_all else 1
         return f"edited {path} ({replaced} replacement{'s' if replaced != 1 else ''})"
@@ -187,6 +218,12 @@ class Workspace:
             visible = []
             for entry in entries:
                 name = entry.name
+                if entry.is_symlink():
+                    try:
+                        if not entry.resolve().is_relative_to(self.root):
+                            continue
+                    except OSError:
+                        continue
                 if entry.is_dir() and name in IGNORED_DIRS:
                     continue
                 if not show_hidden and name.startswith("."):
@@ -204,7 +241,7 @@ class Workspace:
                 branch = "└── " if is_last else "├── "
                 suffix = "/" if entry.is_dir() else ""
                 lines.append(f"{prefix}{branch}{entry.name}{suffix}")
-                if entry.is_dir() and depth < depth_limit:
+                if entry.is_dir() and not entry.is_symlink() and depth < depth_limit:
                     extension = "    " if is_last else "│   "
                     walk(entry, prefix + extension, depth + 1)
 

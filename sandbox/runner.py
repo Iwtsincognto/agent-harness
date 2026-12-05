@@ -1,8 +1,10 @@
+import ctypes
 import hmac
 import json
 import math
 import os
 import platform
+import resource
 import shutil
 import signal
 import subprocess
@@ -15,13 +17,45 @@ WORKSPACE_DIR = Path(os.environ.get("SANDBOX_WORKSPACE", "/workspace")).resolve(
 HOST = os.environ.get("SANDBOX_HOST", "0.0.0.0")
 PORT = int(os.environ.get("SANDBOX_PORT", "8090"))
 AUTH_TOKEN = os.environ.get("SANDBOX_TOKEN", "")
+ALLOW_UNAUTHENTICATED = os.environ.get("SANDBOX_ALLOW_UNAUTHENTICATED", "").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+}
 
 DEFAULT_TIMEOUT = 15.0
 MAX_TIMEOUT = 60.0
 MAX_REQUEST_BYTES = 65_536
 MAX_OUTPUT_BYTES = 65_536
+MAX_CONCURRENT_EXECS = max(1, int(os.environ.get("SANDBOX_MAX_CONCURRENT", "4")))
+MAX_FILE_BYTES = max(1_048_576, int(os.environ.get("SANDBOX_MAX_FILE_BYTES", str(50 * 1024 * 1024))))
+PR_SET_DUMPABLE = 4
 
 SAFE_ENV_PATH = "/usr/local/bin:/usr/bin:/bin"
+_EXEC_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_EXECS)
+
+
+def _clamp_rlimit(limit_name: int, target: int) -> None:
+    try:
+        _, hard = resource.getrlimit(limit_name)
+    except (OSError, ValueError):
+        return
+    bound = target if hard == resource.RLIM_INFINITY else min(hard, target)
+    try:
+        resource.setrlimit(limit_name, (bound, bound))
+    except (OSError, ValueError):
+        return
+
+
+def _harden_process() -> None:
+    if platform.system() == "Linux":
+        try:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
+        except OSError:
+            pass
+    _clamp_rlimit(resource.RLIMIT_CORE, 0)
+    _clamp_rlimit(resource.RLIMIT_FSIZE, MAX_FILE_BYTES)
 
 
 def _shell_argv(command: str) -> list[str]:
@@ -159,7 +193,7 @@ class SandboxHandler(BaseHTTPRequestHandler):
 
     def _authorized(self) -> bool:
         if not AUTH_TOKEN:
-            return True
+            return ALLOW_UNAUTHENTICATED
         provided = self.headers.get("X-Sandbox-Token", "")
         return hmac.compare_digest(provided, AUTH_TOKEN)
 
@@ -202,6 +236,10 @@ class SandboxHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "payload must be an object"})
             return
 
+        if not _EXEC_SEMAPHORE.acquire(blocking=False):
+            self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "sandbox busy"})
+            return
+
         try:
             result = execute_command(
                 command=payload.get("command", ""),
@@ -214,11 +252,16 @@ class SandboxHandler(BaseHTTPRequestHandler):
         except OSError as error:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(error)})
             return
+        finally:
+            _EXEC_SEMAPHORE.release()
 
         self._send_json(HTTPStatus.OK, result)
 
 
 def main() -> None:
+    if not AUTH_TOKEN and not ALLOW_UNAUTHENTICATED:
+        raise RuntimeError("SANDBOX_TOKEN must be set")
+    _harden_process()
     server = ThreadingHTTPServer((HOST, PORT), SandboxHandler)
     try:
         server.serve_forever()

@@ -73,6 +73,8 @@ def test_local_shell_blocks_cwd_escape(tmp_path):
 
     with pytest.raises(ToolError, match="escapes workspace"):
         asyncio.run(shell.run("pwd", cwd=".."))
+    with pytest.raises(ToolError, match="finite"):
+        asyncio.run(shell.run("pwd", timeout=float("nan")))
 
 
 def test_local_shell_timeout_and_truncation(tmp_path):
@@ -315,3 +317,151 @@ def test_sandbox_http_server_end_to_end(tmp_path, monkeypatch):
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_sandbox_fail_closed_and_concurrency_limit(tmp_path, monkeypatch):
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    runner = _load_runner_module()
+    monkeypatch.setattr(runner, "WORKSPACE_DIR", tmp_path.resolve())
+    monkeypatch.setattr(runner, "AUTH_TOKEN", "")
+    monkeypatch.setattr(runner, "ALLOW_UNAUTHENTICATED", False)
+
+    with pytest.raises(RuntimeError, match="SANDBOX_TOKEN"):
+        runner.main()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), runner.SandboxHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+
+    try:
+        with httpx.Client(base_url=base) as client:
+            assert client.get("/info").status_code == 401
+            assert client.post("/exec", json={"command": "echo 1"}).status_code == 401
+
+        monkeypatch.setattr(runner, "AUTH_TOKEN", "tok")
+        monkeypatch.setattr(runner, "_EXEC_SEMAPHORE", threading.BoundedSemaphore(1))
+
+        first_result = {}
+
+        def run_slow():
+            with httpx.Client(base_url=base, timeout=5.0) as slow_client:
+                resp = slow_client.post(
+                    "/exec",
+                    json={"command": "sleep 0.4 && echo done", "timeout": 3.0},
+                    headers={"X-Sandbox-Token": "tok"},
+                )
+                first_result["status"] = resp.status_code
+
+        bg = threading.Thread(target=run_slow)
+        bg.start()
+
+        busy_seen = False
+        with httpx.Client(base_url=base, timeout=5.0) as client:
+            for _ in range(20):
+                resp = client.post(
+                    "/exec",
+                    json={"command": "echo fast"},
+                    headers={"X-Sandbox-Token": "tok"},
+                )
+                if resp.status_code == 429:
+                    busy_seen = True
+                    break
+        bg.join(timeout=5.0)
+
+        assert first_result.get("status") == 200
+        assert busy_seen is True
+
+        with httpx.Client(base_url=base, timeout=5.0) as client:
+            after = client.post(
+                "/exec",
+                json={"command": "echo recovered"},
+                headers={"X-Sandbox-Token": "tok"},
+            )
+            assert after.status_code == 200
+            assert "recovered" in after.json()["stdout"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_sandbox_harden_process_blocks_proc_environ_leak(tmp_path):
+    import os
+    import platform
+    import subprocess
+    import sys
+
+    if platform.system() != "Linux":
+        pytest.skip("Linux prctl/procfs check")
+
+    script = (
+        "import importlib.util, json, os, resource\n"
+        "from pathlib import Path\n"
+        f"spec = importlib.util.spec_from_file_location('r', {str(RUNNER_PATH)!r})\n"
+        "r = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(r)\n"
+        "r._harden_process()\n"
+        "pid = os.getpid()\n"
+        f"res = r.execute_command(f'cat /proc/{{pid}}/environ 2>&1 || true', workspace=Path({str(tmp_path)!r}))\n"
+        "core = resource.getrlimit(resource.RLIMIT_CORE)\n"
+        "print(json.dumps({'stdout': res['stdout'], 'core': list(core)}))\n"
+    )
+    env = dict(os.environ)
+    env["SANDBOX_TOKEN"] = "ultra-secret-proc-token"
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data = json.loads(proc.stdout)
+    assert "ultra-secret-proc-token" not in data["stdout"]
+    assert data["core"] == [0, 0]
+
+
+def test_seccomp_profile_is_valid_allowlist():
+    seccomp_path = RUNNER_PATH.parent / "seccomp.json"
+    profile = json.loads(seccomp_path.read_text(encoding="utf-8"))
+
+    assert profile["defaultAction"] == "SCMP_ACT_ERRNO"
+    archs = {entry["architecture"] for entry in profile["archMap"]}
+    assert {"SCMP_ARCH_X86_64", "SCMP_ARCH_AARCH64"}.issubset(archs)
+
+    allowed = {
+        name
+        for rule in profile["syscalls"]
+        if rule["action"] == "SCMP_ACT_ALLOW"
+        for name in rule["names"]
+    }
+    forbidden = {
+        "ptrace",
+        "mount",
+        "umount2",
+        "bpf",
+        "io_uring_setup",
+        "io_uring_enter",
+        "unshare",
+        "setns",
+        "kexec_load",
+        "reboot",
+        "init_module",
+        "userfaultfd",
+        "keyctl",
+        "setuid",
+        "setgid",
+        "mknod",
+    }
+    assert allowed.isdisjoint(forbidden)
+
+    clone3_rules = [r for r in profile["syscalls"] if "clone3" in r["names"]]
+    assert len(clone3_rules) == 1
+    assert clone3_rules[0]["action"] == "SCMP_ACT_ERRNO"
+    assert clone3_rules[0]["errnoRet"] == 38
+
+    socket_rules = [r for r in profile["syscalls"] if "socket" in r["names"]]
+    assert {r["args"][0]["value"] for r in socket_rules} == {1, 2, 10}

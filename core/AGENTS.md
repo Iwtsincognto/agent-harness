@@ -9,7 +9,7 @@
 - `core/llm.py` — `Gateway`, `LLMResponse`, `ToolCall`, `Usage`; все вызовы LLM идут только через LiteLLM Proxy (`/chat/completions`).
 - `core/agent.py` — самописный цикл нативного tool calling (`max_steps` + финальный проход без тулов при исчерпании лимита).
 - `core/tools.py` — `Tool`, `ToolError`, `ToolRegistry` (JSON-схемы, парсинг аргументов, обрезка длинного вывода, возврат ошибок модели строкой).
-- `core/fs.py` — `Workspace` (изоляция путей внутри `AGENT_WORKSPACE`, блокировка `..` и симлинков наружу) и инструменты `read_file`, `write_file`, `edit_file`, `list_dir`, `read_skill`.
+- `core/fs.py` — `Workspace` (изоляция путей внутри `AGENT_WORKSPACE`, блокировка `..` и симлинков наружу, лимит размера файла `DEFAULT_MAX_FILE_BYTES = 2 MiB`) и инструменты `read_file`, `write_file`, `edit_file`, `list_dir`, `read_skill`.
 - `core/standards.py` — иерархический поиск `AGENTS.md` (от корня к подпапке) и парсинг `SKILL.md` (YAML frontmatter, поиск в `skills/`, `.agents/skills/`, `AGENT_SKILLS_DIR`).
 - `core/sandbox.py` — протокол `ShellExecutor`, HTTP-клиент `SandboxClient` к `sandbox-runner`, кроссплатформенный `LocalShell` (Linux/macOS/PowerShell 7+) и инструменты `run_shell`, `system_info`.
 - `core/store.py` — in-memory дедуп по `task_id` и лок по `user_id` (интерфейс под замену на Redis в M4).
@@ -19,7 +19,7 @@
 - **Шина RabbitMQ**: источник истины — `bot/contract/CONTRACT.md`. Аргументы очередей (`agent.tasks` с DLX `""` → `agent.tasks.dlq`, fanout `replies`, `replies.telegram`, `replies.web`) должны совпадать во всех сервисах. Если `replies.web` получит TTL со стороны веб-бэкенда, обновить `REPLIES_QUEUES` в `core/bus.py` синхронно.
 - **LLM-шлюз**: прямые вызовы провайдеров запрещены. Все модели настраиваются в `core/litellm.config.yaml`, код общается только с `LLM_BASE_URL`.
 - **Без агентских библиотек**: зависимости в `core/pyproject.toml` ограничены транспортом (`aio-pika`, `httpx`, позже клиенты БД/Redis/OTel).
-- **Безопасность**: не логировать текст пользовательских сообщений и секреты; файловые операции не должны выходить за `AGENT_WORKSPACE`; shell по умолчанию выключен без `SANDBOX_URL` или явного `SANDBOX_MODE=local`.
+- **Безопасность**: не логировать текст пользовательских сообщений и секреты; контейнер `agent-core` запускается с `user: "1000:1000"`, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, cgroups-лимитами и `ulimits`; файловые операции не выходят за `AGENT_WORKSPACE` и ограничены по размеру; shell по умолчанию выключен без `SANDBOX_URL` или явного `SANDBOX_MODE=local`.
 
 ## Переменные окружения
 - `RABBITMQ_URL`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` (по умолчанию `main`)
