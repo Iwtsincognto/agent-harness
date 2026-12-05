@@ -10,6 +10,7 @@ import com.pengrad.telegrambot.request.SendChatAction;
 import com.pengrad.telegrambot.request.SendMessage;
 import com.pengrad.telegrambot.request.SetMyCommands;
 import dev.agentharness.bot.messaging.TaskPublisher;
+import dev.agentharness.bot.telegram.command.Command;
 import dev.agentharness.bot.telegram.command.CommandRegistry;
 import io.opentelemetry.api.GlobalOpenTelemetry;
 import io.opentelemetry.api.trace.Span;
@@ -22,6 +23,7 @@ import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 
+import java.util.Optional;
 import java.util.UUID;
 
 @Component
@@ -74,25 +76,38 @@ public class UpdatesRunner {
     }
 
     private void handle(Update update) {
+        Span span = Span.current();
         Message message = update.message();
         // Поддерживается только текст из личных чатов
         if (message == null || message.text() == null || message.from() == null
                 || message.chat().type() != Chat.Type.Private) {
+            span.setAttribute("telegram.update.kind", "ignored");
             return;
         }
 
+        span.setAttribute("telegram.user_id", message.from().id());
         if (message.text().startsWith("/")) {
+            span.setAttribute("telegram.update.kind", "command");
             handleCommand(message);
         } else {
+            span.setAttribute("telegram.update.kind", "text");
             handleText(message, update.updateId());
         }
     }
 
     private void handleCommand(Message message) {
-        String reply = commands.find(message.text())
-                .map(command -> command.reply(message))
+        Optional<Command> command = commands.find(message.text());
+        String name = command.map(Command::command).orElse("unknown");
+        Span.current().setAttribute("telegram.command", name);
+
+        String reply = command
+                .map(c -> c.reply(message))
                 .orElse("Неизвестная команда. Список команд: /help");
         bot.execute(new SendMessage(message.chat().id(), reply));
+        log.atInfo()
+                .addKeyValue("user_id", message.from().id())
+                .addKeyValue("command", name)
+                .log("Command handled");
     }
 
     private void handleText(Message message, int updateId) {

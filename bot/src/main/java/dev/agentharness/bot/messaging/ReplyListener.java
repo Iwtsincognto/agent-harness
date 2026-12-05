@@ -6,6 +6,7 @@ import com.pengrad.telegrambot.request.SendMessage;
 import com.pengrad.telegrambot.response.SendResponse;
 import dev.agentharness.bot.config.RabbitConfig;
 import dev.agentharness.bot.telegram.TextSplitter;
+import io.opentelemetry.api.trace.Span;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.amqp.AmqpRejectAndDontRequeueException;
@@ -33,7 +34,16 @@ public class ReplyListener {
     public void onReply(Message amqpMessage) {
         ReplyMessage reply = parse(amqpMessage);
 
+        Span span = Span.current();
+        span.setAttribute("reply.type", reply.type().value());
+        span.setAttribute("reply.origin", reply.origin().value());
+        span.setAttribute("telegram.user_id", reply.userId());
+        if (reply.taskId() != null) {
+            span.setAttribute("task_id", reply.taskId().toString());
+        }
+
         if (!shouldDeliver(reply)) {
+            span.setAttribute("reply.delivered", false);
             // Returning normally acknowledges the message
             return;
         }
@@ -45,6 +55,7 @@ public class ReplyListener {
                 throw new IllegalStateException("Telegram error: " + response.description());
             }
         }
+        span.setAttribute("reply.delivered", true);
         log.atInfo()
                 .addKeyValue("task_id", reply.taskId())
                 .addKeyValue("type", reply.type().value())

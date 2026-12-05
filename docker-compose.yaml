@@ -41,6 +41,10 @@ services:
     configs:
       - source: grafana-datasources
         target: /etc/grafana/provisioning/datasources/datasources.yaml
+      - source: grafana-dashboards-provider
+        target: /etc/grafana/provisioning/dashboards/dashboards.yaml
+      - source: grafana-dashboard-telegram-bot
+        target: /etc/grafana/dashboards/telegram-bot.json
     volumes:
       - grafana-data:/var/lib/grafana
     depends_on:
@@ -76,6 +80,8 @@ services:
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
       OTEL_LOGS_EXPORTER: otlp
       OTEL_METRICS_EXPORTER: none
+      OTEL_INSTRUMENTATION_OKHTTP_ENABLED: "false"
+      OTEL_INSTRUMENTATION_LOGBACK_APPENDER_EXPERIMENTAL_CAPTURE_KEY_VALUE_PAIR_ATTRIBUTES: "true"
     networks:
       - backend
     restart: unless-stopped
@@ -109,14 +115,43 @@ configs:
       apiVersion: 1
       datasources:
         - name: Loki
+          uid: loki
           type: loki
           access: proxy
           url: http://loki:3100
           isDefault: true
+          jsonData:
+            derivedFields:
+              - name: trace_id
+                matcherType: label
+                matcherRegex: trace_id
+                url: "$${__value.raw}"
+                datasourceUid: jaeger
+                urlDisplayLabel: Открыть трейс
         - name: Jaeger
+          uid: jaeger
           type: jaeger
           access: proxy
           url: http://jaeger:16686
+          jsonData:
+            tracesToLogsV2:
+              datasourceUid: loki
+              filterByTraceID: false
+              customQuery: true
+              query: '{service_name=~".+"} | trace_id="$${__trace.traceId}"'
+
+  grafana-dashboards-provider:
+    content: |
+      apiVersion: 1
+      providers:
+        - name: default
+          type: file
+          allowUiUpdates: false
+          options:
+            path: /etc/grafana/dashboards
+
+  grafana-dashboard-telegram-bot:
+    file: ./infra/grafana/dashboards/telegram-bot.json
 
 networks:
   # контейнер с песочницей в эту сеть НЕ ПОМЕЩАЕМ!
