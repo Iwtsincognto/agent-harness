@@ -86,12 +86,38 @@ services:
       - backend
     restart: unless-stopped
 
+  postgres:
+    image: pgvector/pgvector:pg16-trixie
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+      LITELLM_POSTGRES_PASSWORD: ${LITELLM_POSTGRES_PASSWORD:?LITELLM_POSTGRES_PASSWORD is required}
+      CORE_POSTGRES_PASSWORD: ${CORE_POSTGRES_PASSWORD:?CORE_POSTGRES_PASSWORD is required}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infra/postgres/init-databases.sql:/docker-entrypoint-initdb.d/init-databases.sql:ro
+    networks:
+      - backend
+    healthcheck:
+      test: >-
+        PGPASSWORD="$$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U postgres -d postgres -Atqc
+        "SELECT count(*) FROM pg_database WHERE datname IN ('litellm', 'agent_core')"
+        | grep -qx 2
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
   litellm:
     image: ghcr.io/berriai/litellm:main-stable
     command: ["--config", "/etc/litellm/config.yaml", "--port", "4000"]
+    depends_on:
+      postgres:
+        condition: service_healthy
     volumes:
       - ./core/litellm.config.yaml:/etc/litellm/config.yaml:ro
     environment:
+      DATABASE_URL: postgresql://litellm:${LITELLM_POSTGRES_PASSWORD}@postgres:5432/litellm
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY is required}
       OPENAI_API_KEY: ${OPENAI_API_KEY}
     networks:
@@ -145,6 +171,24 @@ services:
       retries: 5
     restart: unless-stopped
 
+  core-migrate:
+    image: migrate/migrate:v4.20.1
+    command:
+      - -path
+      - /migrations
+      - -database
+      - postgres://agent_core@postgres:5432/agent_core?sslmode=disable
+      - up
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: ${CORE_POSTGRES_PASSWORD:?CORE_POSTGRES_PASSWORD is required}
+    volumes:
+      - ./core/migrations:/migrations:ro
+    networks:
+      - backend
+
   agent-core:
     build: ./core
     init: true
@@ -168,6 +212,8 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
     depends_on:
+      core-migrate:
+        condition: service_completed_successfully
       rabbitmq:
         condition: service_healthy
       litellm:
@@ -176,6 +222,7 @@ services:
         condition: service_healthy
     environment:
       RABBITMQ_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq:5672/%2F
+      CORE_DATABASE_URL: postgresql://agent_core:${CORE_POSTGRES_PASSWORD}@postgres:5432/agent_core
       LLM_BASE_URL: http://litellm:4000
       LLM_API_KEY: ${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY is required}
       LLM_MODEL: ${LLM_MODEL:-main}
@@ -267,3 +314,4 @@ volumes:
   grafana-data:
   loki-data:
   agent_workspace:
+  postgres_data:
