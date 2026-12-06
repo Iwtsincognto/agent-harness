@@ -59,7 +59,8 @@ async def run() -> None:
     gateway = Gateway(
         base_url=env("LLM_BASE_URL", "http://litellm:4000"),
         api_key=env("LLM_API_KEY", ""),
-        model=env("CHAT_MODEL"),
+        chat_model=env("CHAT_MODEL"),
+        embedding_model=env("EMBEDDING_MODEL"),
     )
     agent = Agent(
         gateway,
