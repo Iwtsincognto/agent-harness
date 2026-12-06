@@ -52,7 +52,7 @@ def _build_mcp_clients() -> dict[str, McpHttpClient]:
     clients: dict[str, McpHttpClient] = {}
     mcp_url = env("MCP_SERVER_URL", "").strip()
     if mcp_url:
-        clients["local"] = McpHttpClient(mcp_url)
+        clients["local"] = McpHttpClient(mcp_url, forward_user_id=True)
     tavily_key = env("TAVILY_API_KEY", "").strip()
     if tavily_key:
         clients["tavily"] = McpHttpClient(TAVILY_MCP_URL, bearer_token=tavily_key)

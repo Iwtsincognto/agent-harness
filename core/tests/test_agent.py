@@ -485,3 +485,28 @@ def test_agent_max_steps_empty_final_falls_back(tmp_path, history):
     reply = asyncio.run(agent.handle(make_task(text="покажи")))
 
     assert reply.text == MAX_STEPS_MESSAGE
+
+
+def test_agent_sets_mcp_user_context_for_tool_calls(history):
+    from core.mcp import _current_user_id
+
+    observed = []
+
+    def capture_user() -> str:
+        observed.append(_current_user_id.get())
+        return "ok"
+
+    tools = ToolRegistry()
+    tools.register(Tool("mcp_create_reminder", "desc", {}, capture_user))
+    gateway = FakeGateway(
+        responses=[
+            LLMResponse(tool_calls=(ToolCall("c1", "mcp_create_reminder", "{}"),)),
+            LLMResponse(content="готово"),
+        ]
+    )
+    agent = Agent(gateway, Store(), history, tools=tools)
+    reply = asyncio.run(agent.handle(make_task(text="напомни")))
+
+    assert reply.text == "готово"
+    assert observed == [123]
+    assert _current_user_id.get() is None
