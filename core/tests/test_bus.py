@@ -2,7 +2,9 @@ import asyncio
 import json
 
 import aio_pika
+import pytest
 
+from core import bus as bus_module
 from core.bus import ATTEMPTS_HEADER, REPLIES_EXCHANGE, TASKS_DLQ, TASKS_QUEUE, Bus
 from core.errors import RetryLater
 from core.models import Reply, Task
@@ -184,10 +186,15 @@ def test_on_task_dedup_none_acks_without_publish():
     assert ch.exchanges[REPLIES_EXCHANGE].published == []
 
 
-def test_on_task_drops_malformed_json():
+@pytest.mark.parametrize(
+    "body",
+    [b"{broken", json.dumps(dict(json.loads(TASK_PAYLOAD), text="before\x00after")).encode()],
+    ids=["invalid-json", "null-character"],
+)
+def test_on_task_drops_malformed_input(body):
     bus, ch = _make_bus()
     called = []
-    msg = FakeMessage(body=b"{broken")
+    msg = FakeMessage(body=body)
 
     async def handler(task: Task):
         called.append(task)
@@ -197,6 +204,7 @@ def test_on_task_drops_malformed_json():
     assert msg.acked is True
     assert called == []
     assert ch.exchanges[REPLIES_EXCHANGE].published == []
+    assert ch.default_exchange.published == []
 
 
 def test_on_task_retry_later_republishes_preserving_metadata():
@@ -268,3 +276,45 @@ def test_consume_tasks_binds_both_queues():
     asyncio.run(bus.consume_tasks(noop, noop))
     assert len(ch.queues[TASKS_QUEUE].consumers) == 1
     assert len(ch.queues[TASKS_DLQ].consumers) == 1
+
+
+def test_task_timeout_retries_then_dead_letters(monkeypatch):
+    monkeypatch.setattr(bus_module, "TASK_ATTEMPT_TIMEOUT", 0.0)
+    bus, channel = _make_bus()
+
+    async def stalled(task):
+        await asyncio.Event().wait()
+
+    first = FakeMessage()
+    asyncio.run(bus._on_task(stalled, first))
+    republished, _ = channel.default_exchange.published[0]
+    assert republished.headers[ATTEMPTS_HEADER] == 2
+    assert first.acked
+
+    last = FakeMessage(headers={ATTEMPTS_HEADER: 3})
+    asyncio.run(bus._on_task(stalled, last))
+    assert last.nacked is False
+    assert not last.acked
+
+
+@pytest.mark.parametrize("dead_letter", [False, True])
+def test_publication_timeout_requeues_unconfirmed_message(monkeypatch, dead_letter):
+    monkeypatch.setattr(bus_module, "PUBLISH_TIMEOUT", 0.0)
+    bus, channel = _make_bus()
+    message = FakeMessage()
+
+    async def stalled(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    async def reply(task):
+        return Reply.error(task, "упало")
+
+    if dead_letter:
+        monkeypatch.setattr(channel.exchanges[REPLIES_EXCHANGE], "publish", stalled)
+        asyncio.run(bus._on_dead_letter(reply, message))
+    else:
+        monkeypatch.setattr(channel.default_exchange, "publish", stalled)
+        asyncio.run(bus._republish(message))
+
+    assert message.nacked is True
+    assert not message.acked

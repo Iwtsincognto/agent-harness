@@ -156,11 +156,14 @@ def test_sandbox_runner_execute_command(tmp_path, monkeypatch):
     assert "truncated" in capped["stdout"]
 
 
-def test_agent_executes_shell_and_system_info(tmp_path):
+def test_agent_executes_shell_and_system_info(tmp_path, history):
     class SequenceGateway:
         def __init__(self, responses):
             self._responses = list(responses)
             self.calls = []
+
+        async def count_input_tokens(self, messages, tools=None):
+            return 1
 
         async def chat(self, messages, tools=None):
             self.calls.append({"messages": list(messages), "tools": tools})
@@ -186,6 +189,7 @@ def test_agent_executes_shell_and_system_info(tmp_path):
     agent = Agent(
         gateway,
         Store(),
+        history,
         workspace=Workspace(tmp_path),
         shell=LocalShell(tmp_path),
     )

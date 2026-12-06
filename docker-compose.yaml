@@ -86,16 +86,55 @@ services:
       - backend
     restart: unless-stopped
 
+  postgres:
+    image: pgvector/pgvector:pg16-trixie
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+      LITELLM_POSTGRES_PASSWORD: ${LITELLM_POSTGRES_PASSWORD:?LITELLM_POSTGRES_PASSWORD is required}
+      CORE_POSTGRES_PASSWORD: ${CORE_POSTGRES_PASSWORD:?CORE_POSTGRES_PASSWORD is required}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infra/postgres/init-databases.sql:/docker-entrypoint-initdb.d/init-databases.sql:ro
+    networks:
+      - backend
+    healthcheck:
+      test: >-
+        PGPASSWORD="$$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U postgres -d postgres -Atqc
+        "SELECT count(*) FROM pg_database WHERE datname IN ('litellm', 'agent_core')"
+        | grep -qx 2
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
   litellm:
     image: ghcr.io/berriai/litellm:main-stable
     command: ["--config", "/etc/litellm/config.yaml", "--port", "4000"]
+    depends_on:
+      postgres:
+        condition: service_healthy
     volumes:
       - ./core/litellm.config.yaml:/etc/litellm/config.yaml:ro
     environment:
+      DATABASE_URL: postgresql://litellm:${LITELLM_POSTGRES_PASSWORD}@postgres:5432/litellm
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY is required}
-      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
     networks:
       - backend
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "from urllib.request import urlopen; urlopen('http://127.0.0.1:4000/health/readiness', timeout=2).close()",
+        ]
+      interval: 5s
+      timeout: 3s
+      start_period: 120s
+      retries: 6
     restart: unless-stopped
 
   sandbox-runner:
@@ -145,6 +184,44 @@ services:
       retries: 5
     restart: unless-stopped
 
+  core-migrate:
+    image: migrate/migrate:v4.20.1
+    command:
+      - -path
+      - /migrations
+      - -database
+      - postgres://agent_core@postgres:5432/agent_core?sslmode=disable
+      - up
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: ${CORE_POSTGRES_PASSWORD:?CORE_POSTGRES_PASSWORD is required}
+    volumes:
+      - ./core/migrations:/migrations:ro
+    networks:
+      - backend
+
+  mcp-server:
+    build: ./mcp_server
+    environment:
+      ICS_URL: ${MCP_ICS_URL:-}
+      ICS_TIMEZONE: ${MCP_ICS_TIMEZONE:-UTC}
+    networks:
+      - backend
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import socket; socket.create_connection(('127.0.0.1', 8080), timeout=2).close()",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
   agent-core:
     build: ./core
     init: true
@@ -168,17 +245,27 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
     depends_on:
+      core-migrate:
+        condition: service_completed_successfully
       rabbitmq:
         condition: service_healthy
       litellm:
-        condition: service_started
+        condition: service_healthy
+      mcp-server:
+        condition: service_healthy
       sandbox-runner:
         condition: service_healthy
     environment:
       RABBITMQ_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq:5672/%2F
+      CORE_DATABASE_URL: postgresql://agent_core:${CORE_POSTGRES_PASSWORD}@postgres:5432/agent_core
       LLM_BASE_URL: http://litellm:4000
       LLM_API_KEY: ${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY is required}
-      LLM_MODEL: ${LLM_MODEL:-main}
+      CHAT_MODEL: ${CORE_CHAT_MODEL:?CORE_CHAT_MODEL is required}
+      EMBEDDING_MODEL: ${CORE_EMBEDDING_MODEL:?CORE_EMBEDDING_MODEL is required}
+      MCP_SERVER_URL: ${MCP_SERVER_URL-http://mcp-server:8080/mcp}
+      TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      AGENT_INPUT_TOKEN_BUDGET: ${AGENT_INPUT_TOKEN_BUDGET:-24000}
       AGENT_WORKSPACE: /workspace
       AGENT_MAX_WORKSPACE_BYTES: "268435456"
       SANDBOX_URL: http://sandbox-runner:8090
@@ -267,3 +354,4 @@ volumes:
   grafana-data:
   loki-data:
   agent_workspace:
+  postgres_data:

@@ -4,20 +4,29 @@ from datetime import UTC, datetime
 
 import pytest
 
-from core.agent import MAX_STEPS_MESSAGE, Agent
+from core.agent import HISTORY_SUMMARY_PROMPT, MAX_STEPS_MESSAGE, Agent
+from core.embedding import Embedding
 from core.errors import RetryLater
 from core.fs import Workspace
+from core.history import ChatMessage, ChatSummary
 from core.llm import GatewayError, LLMResponse, ToolCall
 from core.models import Task
 from core.store import Store
+from core.tools import Tool, ToolRegistry
 
 
 class FakeGateway:
-    def __init__(self, responses=None, answer="ок"):
+    def __init__(self, responses=None, answer="ок", input_tokens=10):
         if responses is None:
             responses = [LLMResponse(content=answer)]
         self._responses = list(responses)
         self.calls = []
+        self.count_calls = []
+        self.input_tokens = input_tokens
+
+    async def count_input_tokens(self, messages, tools=None):
+        self.count_calls.append({"messages": list(messages), "tools": tools})
+        return self.input_tokens
 
     async def chat(self, messages, tools=None):
         self.calls.append({"messages": list(messages), "tools": tools})
@@ -26,9 +35,22 @@ class FakeGateway:
         return self._responses.pop(0)
 
 
-class FailingGateway:
+class FailingGateway(FakeGateway):
     async def chat(self, messages, tools=None):
         raise GatewayError("boom")
+
+
+class CountingGateway(FakeGateway):
+    def __init__(self, counts, responses):
+        super().__init__(responses=responses)
+        self._counts = iter(counts)
+
+    async def count_input_tokens(self, messages, tools=None):
+        await super().count_input_tokens(messages, tools)
+        count = next(self._counts)
+        if isinstance(count, GatewayError):
+            raise count
+        return count
 
 
 def make_task(task_id="7b0c1f2e-4a53-4d1e-9a7e-1c2d3e4f5a6b", text="привет"):
@@ -41,9 +63,20 @@ def make_task(task_id="7b0c1f2e-4a53-4d1e-9a7e-1c2d3e4f5a6b", text="привет
     )
 
 
-def test_agent_answers_through_gateway():
+def completed_turns(count):
+    return [
+        message
+        for turn in range(1, count + 1)
+        for message in (
+            ChatMessage("user", f"Вопрос {turn}", 2 * turn - 1, str(turn)),
+            ChatMessage("assistant", f"Ответ {turn}", 2 * turn, str(turn)),
+        )
+    ]
+
+
+def test_agent_answers_through_gateway(history):
     gateway = FakeGateway(answer="привет!")
-    agent = Agent(gateway, Store())
+    agent = Agent(gateway, Store(), history)
 
     reply = asyncio.run(agent.handle(make_task()))
 
@@ -55,42 +88,287 @@ def test_agent_answers_through_gateway():
     assert gateway.calls[0]["tools"] is None
 
 
-def test_agent_dedups_same_task():
-    agent = Agent(FakeGateway(), Store())
+def test_first_registered_tool_wins_and_agent_keeps_mcp_and_built_in_tools(history, tmp_path):
+    tools = ToolRegistry()
+    tools.register(Tool("mcp_read_file", "first", {}, lambda **_: "first"))
+    tools.register(Tool("mcp_read_file", "second", {}, lambda **_: "second"))
+
+    gateway = FakeGateway(
+        responses=[
+            LLMResponse(
+                tool_calls=(
+                    ToolCall("call_1", "read_file", '{"path":"note.txt"}'),
+                    ToolCall("call_2", "mcp_read_file", "{}"),
+                )
+            ),
+            LLMResponse(content="ок"),
+        ]
+    )
+    (tmp_path / "note.txt").write_text("local content", encoding="utf-8")
+    agent = Agent(gateway, Store(), history, workspace=Workspace(tmp_path), tools=tools)
+
+    asyncio.run(agent.handle(make_task()))
+
+    local_result, mcp_result = gateway.calls[1]["messages"][-2:]
+    assert local_result["role"] == "tool"
+    assert "local content" in local_result["content"]
+    assert mcp_result["content"] == "first"
+    assert "read_file" not in tools
+
+
+def test_agent_warns_when_input_exceeds_token_budget(history, caplog):
+    gateway = FakeGateway(input_tokens=101)
+    agent = Agent(gateway, Store(), history, input_token_budget=100)
+
+    reply = asyncio.run(agent.handle(make_task()))
+
+    assert reply.text == "ок"
+    assert "estimated input tokens 101, budget 100" in caplog.text
+
+
+def test_agent_answers_when_token_counter_is_unavailable(history, caplog):
+    class UnavailableCounter(FakeGateway):
+        async def count_input_tokens(self, messages, tools=None):
+            raise GatewayError("llm token counter returned 503")
+
+    agent = Agent(UnavailableCounter(), Store(), history)
+
+    reply = asyncio.run(agent.handle(make_task()))
+
+    assert reply.text == "ок"
+    assert "could not count input tokens" in caplog.text
+
+
+def test_agent_loads_history_and_replays_saved_answer(history):
+    gateway = FakeGateway(answer="Агент")
+    task = make_task(text="Как тебя зовут?")
+    history.messages[task.user_id] = [ChatMessage("assistant", "Меня зовут Агент.")]
+
+    reply = asyncio.run(Agent(gateway, Store(), history=history).handle(task))
+    redelivered = asyncio.run(Agent(gateway, Store(), history=history).handle(task))
+
+    assert history.reads == [task.user_id]
+    assert len(gateway.calls) == 1
+    assert gateway.count_calls == gateway.calls
+    assert gateway.calls[0]["messages"][0]["role"] == "system"
+    assert gateway.calls[0]["messages"][1:] == [
+        {"role": "assistant", "content": "Меня зовут Агент."},
+        {"role": "user", "content": "Как тебя зовут?"},
+    ]
+    assert redelivered == reply
+    assert reply.text == "Агент"
+    assert history.messages[task.user_id] == [
+        ChatMessage("assistant", "Меня зовут Агент."),
+        ChatMessage("user", task.text),
+        ChatMessage("assistant", reply.text),
+    ]
+
+
+def test_agent_includes_summary_before_recent_messages(history):
+    task = make_task(text="Продолжай")
+    history.summaries[task.user_id] = ChatSummary("Обсуждали миграции.", 10)
+    history.messages[task.user_id] = [ChatMessage("assistant", "Используем golang-migrate.")]
+    gateway = FakeGateway()
+
+    system_prompt = "Пользовательская системная инструкция"
+    agent = Agent(gateway, Store(), history, system_prompt=system_prompt)
+    asyncio.run(agent.handle(task))
+
+    assert gateway.count_calls == gateway.calls
+    assert gateway.calls[0]["messages"] == [
+        {"role": "system", "content": f"{system_prompt}\n\n{HISTORY_SUMMARY_PROMPT}"},
+        {"role": "user", "content": "Резюме диалога:\nОбсуждали миграции."},
+        {"role": "assistant", "content": "Используем golang-migrate."},
+        {"role": "user", "content": "Продолжай"},
+    ]
+
+
+def test_agent_memory_tools_use_current_user_and_embedding_modes(history):
+    expected_embedding = Embedding((0.5,) * 1024)
+
+    class MemoryGateway(FakeGateway):
+        async def embed(self, text, *, input_type):
+            embedding_calls.append((text, input_type))
+            return expected_embedding
+
+    class Memory:
+        async def save_memory(self, user_id, text, embedding):
+            assert embedding == expected_embedding
+            saved.append((user_id, text))
+
+        async def search_memory(self, user_id, embedding, limit):
+            assert embedding == expected_embedding
+            return [text for owner, text in saved if owner == user_id][:limit]
+
     task = make_task()
+    saved = [(task.user_id + 1, "Чужой факт")]
+    embedding_calls = []
+    gateway = MemoryGateway(responses=[
+        LLMResponse(tool_calls=(
+            ToolCall("save", "save_memory", '{"text": " Мой факт "}'),
+            ToolCall("search", "search_memory", '{"query": " Моя заметка "}'),
+            ToolCall("long_fact", "save_memory", json.dumps({"text": "я" * 1001})),
+            ToolCall("long_query", "search_memory", json.dumps({"query": "я" * 301})),
+            ToolCall("other", "search_memory", '{"query": "Чужое", "user_id": 124}'),
+        )),
+        LLMResponse(content="Ок"),
+    ])
 
-    first = asyncio.run(agent.handle(task))
-    second = asyncio.run(agent.handle(task))
+    reply = asyncio.run(Agent(gateway, Store(), history, memory=Memory()).handle(task))
 
-    assert first is not None
-    assert second is None
+    assert reply.text == "Ок"
+    assert saved[-1] == (task.user_id, "Мой факт")
+    assert embedding_calls == [("Мой факт", "search_document"), ("Моя заметка", "search_query")]
+    schemas = gateway.calls[0]["tools"]
+    assert [schema["function"]["name"] for schema in schemas] == ["save_memory", "search_memory"]
+    assert schemas[0]["function"]["parameters"]["properties"]["text"]["maxLength"] == 1000
+    assert schemas[1]["function"]["parameters"]["properties"]["query"]["maxLength"] == 300
+    results = {message["tool_call_id"]: message["content"] for message in gateway.calls[1]["messages"]
+               if message["role"] == "tool"}
+    assert json.loads(results["search"]) == ["Мой факт"]
+    assert results["long_fact"] == "error: text exceeds 1000 characters"
+    assert results["long_query"] == "error: text exceeds 300 characters"
+    assert results["other"].startswith("error:")
 
 
-def test_agent_busy_user_raises_retry_later():
+@pytest.mark.parametrize("valid_summary", [True, False])
+def test_agent_compacts_over_budget_history(history, valid_summary):
+    task = make_task(text="Продолжай")
+    previous_summary = ChatSummary("Предыдущее резюме", 2)
+    history.summaries[task.user_id] = previous_summary
+    history.messages[task.user_id] = completed_turns(6)
+    summary_text = "Новое резюме" if valid_summary else ""
+    gateway = CountingGateway(
+        counts=[101, 105, 80, 90],
+        responses=[LLMResponse(content=summary_text), LLMResponse(content="Ок")],
+    )
+
+    reply = asyncio.run(Agent(gateway, Store(), history, input_token_budget=100).handle(task))
+
+    compact_request, chat_request = gateway.calls
+    assert compact_request["tools"] is None
+    assert json.loads(compact_request["messages"][1]["content"]) == {
+        "previous_summary": previous_summary.text,
+        "messages": [
+            {"role": "user", "text": "Вопрос 2"},
+            {"role": "assistant", "text": "Ответ 2"},
+        ],
+    }
+    assert reply.text == "Ок"
+    assert chat_request["messages"][-1] == {"role": "user", "content": "Продолжай"}
+    if valid_summary:
+        assert history.summaries[task.user_id] == ChatSummary(summary_text, 4)
+        assert gateway.count_calls[-1] == chat_request
+        assert chat_request["messages"][1]["content"] == "Резюме диалога:\nНовое резюме"
+        assert chat_request["messages"][2]["content"] == "Вопрос 3"
+    else:
+        assert history.summaries[task.user_id] == previous_summary
+        assert gateway.count_calls[0] == chat_request
+
+
+@pytest.mark.parametrize("candidate_tokens", [101, 120, GatewayError("counter unavailable")])
+@pytest.mark.parametrize("previous_summary", [None, ChatSummary("Предыдущее резюме", 2)])
+def test_agent_keeps_current_context_when_summary_cannot_reduce_input(
+    history, tmp_path, candidate_tokens, previous_summary
+):
+    task = make_task(text="Продолжай")
+    if previous_summary is not None:
+        history.summaries[task.user_id] = previous_summary
+    history.messages[task.user_id] = completed_turns(6)
+    gateway = CountingGateway(
+        counts=[101, 80, candidate_tokens],
+        responses=[LLMResponse(content="Пробное резюме"), LLMResponse(content="Ок")],
+    )
+    agent = Agent(gateway, Store(), history, workspace=Workspace(tmp_path), input_token_budget=100)
+
+    reply = asyncio.run(agent.handle(task))
+
+    assert reply.text == "Ок"
+    assert history.summaries.get(task.user_id) == previous_summary
+    original_request, _, candidate_request = gateway.count_calls
+    assert gateway.calls[-1] == original_request
+    assert candidate_request["messages"][1]["content"] == "Резюме диалога:\nПробное резюме"
+    assert candidate_request["messages"][-1] == original_request["messages"][-1]
+    assert candidate_request["tools"] == original_request["tools"]
+    assert candidate_request["tools"]
+
+
+def test_agent_stops_compacting_after_three_batches(history):
+    task = make_task(text="Продолжай")
+    history.messages[task.user_id] = completed_turns(32)
+    gateway = CountingGateway(
+        counts=[140, 80, 130, 80, 120, 80, 110],
+        responses=[
+            LLMResponse(content="Первое резюме"),
+            LLMResponse(content="Второе резюме"),
+            LLMResponse(content="Третье резюме"),
+            LLMResponse(content="Ответ на текущий вопрос"),
+        ],
+    )
+
+    reply = asyncio.run(Agent(gateway, Store(), history, input_token_budget=100).handle(task))
+
+    assert reply.text == "Ответ на текущий вопрос"
+    assert len(gateway.calls) == 4
+    assert gateway.count_calls[-1] == gateway.calls[-1]
+    assert history.summaries[task.user_id] == ChatSummary("Третье резюме", 48)
+    assert gateway.calls[-1]["messages"][1]["content"] == "Резюме диалога:\nТретье резюме"
+    assert gateway.calls[-1]["messages"][2]["content"] == "Вопрос 25"
+    assert gateway.calls[-1]["messages"][-1]["content"] == task.text
+
+
+def test_agent_compacts_interleaved_turns_together(history):
+    task = make_task(text="Продолжай")
+    history.messages[task.user_id] = [
+        ChatMessage("user", "Вопрос 1", 1, "1"),
+        ChatMessage("user", "Вопрос 2", 2, "2"),
+        ChatMessage("assistant", "Ответ 1", 3, "1"),
+        ChatMessage("assistant", "Ответ 2", 4, "2"),
+        *completed_turns(5)[4:],
+    ]
+    gateway = CountingGateway(
+        counts=[101, 105, 80, 90],
+        responses=[LLMResponse(content="Резюме двух задач"), LLMResponse(content="Ок")],
+    )
+
+    asyncio.run(Agent(gateway, Store(), history, input_token_budget=100).handle(task))
+
+    compact_request, chat_request = gateway.calls
+    transcript = json.loads(compact_request["messages"][1]["content"])
+    assert transcript["messages"] == [
+        {"role": "user", "text": "Вопрос 1"},
+        {"role": "user", "text": "Вопрос 2"},
+        {"role": "assistant", "text": "Ответ 1"},
+        {"role": "assistant", "text": "Ответ 2"},
+    ]
+    assert history.summaries[task.user_id] == ChatSummary("Резюме двух задач", 4)
+    assert chat_request["messages"][1]["content"] == "Резюме диалога:\nРезюме двух задач"
+    assert chat_request["messages"][2]["content"] == "Вопрос 3"
+
+
+def test_agent_busy_user_raises_retry_later(history):
     store = Store()
     store.acquire(123)
-    agent = Agent(FakeGateway(), store)
+    agent = Agent(FakeGateway(), store, history)
 
     with pytest.raises(RetryLater):
         asyncio.run(agent.handle(make_task()))
 
 
-def test_agent_gateway_failure_keeps_task_retriable():
+def test_agent_gateway_failure_keeps_task_retriable(history):
     store = Store()
-    agent = Agent(FailingGateway(), store)
+    agent = Agent(FailingGateway(), store, history)
     task = make_task()
 
     with pytest.raises(GatewayError):
         asyncio.run(agent.handle(task))
 
-    assert not store.is_done(task.task_id)
-
-    healed = Agent(FakeGateway(answer="поправился"), store)
+    healed = Agent(FakeGateway(answer="поправился"), store, history)
     reply = asyncio.run(healed.handle(task))
     assert reply.text == "поправился"
 
 
-def test_agent_tool_loop_reads_edits_and_loads_nested_agents(tmp_path):
+def test_agent_tool_loop_reads_edits_and_loads_nested_agents(tmp_path, history):
     (tmp_path / "AGENTS.md").write_text("Общее правило: пиши кратко.", encoding="utf-8")
     sub = tmp_path / "pkg"
     sub.mkdir()
@@ -127,7 +405,7 @@ def test_agent_tool_loop_reads_edits_and_loads_nested_agents(tmp_path):
         ]
     )
 
-    agent = Agent(gateway, Store(), workspace=Workspace(tmp_path))
+    agent = Agent(gateway, Store(), history, workspace=Workspace(tmp_path))
     reply = asyncio.run(agent.handle(make_task(text="обнови приветствие")))
 
     assert reply.text == "Готово, обновил pkg/hello.txt"
@@ -155,7 +433,7 @@ def test_agent_tool_loop_reads_edits_and_loads_nested_agents(tmp_path):
     assert "Правило pkg" not in edit_result
 
 
-def test_agent_recovers_from_tool_errors(tmp_path):
+def test_agent_recovers_from_tool_errors(tmp_path, history):
     gateway = FakeGateway(
         responses=[
             LLMResponse(
@@ -168,7 +446,7 @@ def test_agent_recovers_from_tool_errors(tmp_path):
             LLMResponse(content="файла нет"),
         ]
     )
-    agent = Agent(gateway, Store(), workspace=Workspace(tmp_path))
+    agent = Agent(gateway, Store(), history, workspace=Workspace(tmp_path))
     reply = asyncio.run(agent.handle(make_task(text="прочитай")))
 
     assert reply.text == "файла нет"
@@ -178,7 +456,7 @@ def test_agent_recovers_from_tool_errors(tmp_path):
     assert tool_msgs[2].startswith("error: invalid json")
 
 
-def test_agent_max_steps_triggers_final_call_without_tools(tmp_path):
+def test_agent_max_steps_triggers_final_call_without_tools(tmp_path, history):
     looping = ToolCall(id="c1", name="list_dir", arguments="{}")
     gateway = FakeGateway(
         responses=[
@@ -187,7 +465,7 @@ def test_agent_max_steps_triggers_final_call_without_tools(tmp_path):
             LLMResponse(content="итог после лимита"),
         ]
     )
-    agent = Agent(gateway, Store(), workspace=Workspace(tmp_path), max_steps=2)
+    agent = Agent(gateway, Store(), history, workspace=Workspace(tmp_path), max_steps=2)
     reply = asyncio.run(agent.handle(make_task(text="покажи файлы")))
 
     assert reply.text == "итог после лимита"
@@ -195,7 +473,7 @@ def test_agent_max_steps_triggers_final_call_without_tools(tmp_path):
     assert gateway.calls[2]["tools"] is None
 
 
-def test_agent_max_steps_empty_final_falls_back(tmp_path):
+def test_agent_max_steps_empty_final_falls_back(tmp_path, history):
     looping = ToolCall(id="c1", name="list_dir", arguments="{}")
     gateway = FakeGateway(
         responses=[
@@ -203,7 +481,7 @@ def test_agent_max_steps_empty_final_falls_back(tmp_path):
             LLMResponse(content=""),
         ]
     )
-    agent = Agent(gateway, Store(), workspace=Workspace(tmp_path), max_steps=1)
+    agent = Agent(gateway, Store(), history, workspace=Workspace(tmp_path), max_steps=1)
     reply = asyncio.run(agent.handle(make_task(text="покажи")))
 
     assert reply.text == MAX_STEPS_MESSAGE
