@@ -1,9 +1,11 @@
 import inspect
 import json
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 DEFAULT_MAX_OUTPUT_CHARS = 32_000
+log = logging.getLogger("tools")
 
 
 class ToolError(Exception):
@@ -37,6 +39,9 @@ class ToolRegistry:
         self._max_output_chars = max_output_chars
 
     def register(self, tool: Tool) -> None:
+        if tool.name in self._tools:
+            log.warning("skipping duplicate tool %s", tool.name)
+            return
         self._tools[tool.name] = tool
 
     def copy(self) -> "ToolRegistry":

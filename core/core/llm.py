@@ -6,6 +6,7 @@ from typing import Literal
 import httpx
 
 from .embedding import Embedding
+from .history import ChatMessage
 from .http_logging import outbound_http_hooks
 
 log = logging.getLogger("llm")
@@ -15,6 +16,10 @@ CHAT_FUNCTION_NAME = re.compile(rf"[A-Za-z0-9_-]{{1,{MAX_CHAT_FUNCTION_NAME_LENG
 NON_CHAT_FUNCTION_NAME_CHARS = re.compile(r"[^A-Za-z0-9_-]+")
 
 EmbeddingInputType = Literal["search_document", "search_query"]
+
+
+def chat_message_payload(message: ChatMessage) -> dict[str, str]:
+    return {"role": message.role, "content": message.text}
 
 
 class GatewayError(RuntimeError):

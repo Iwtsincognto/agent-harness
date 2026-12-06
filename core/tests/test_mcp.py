@@ -6,6 +6,7 @@ import pytest
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
+from core import main
 from core.mcp import McpHttpClient, McpTool, register_mcp_tools
 from core.tools import ToolError, ToolRegistry
 
@@ -82,6 +83,76 @@ def test_unavailable_mcp_server_does_not_register_tools():
             await client.aclose()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("local_available", [True, False])
+def test_tavily_and_local_mcp_clients(monkeypatch, local_available):
+    local = _server()
+    tavily = FastMCP(
+        "tavily",
+        streamable_http_path="/mcp/",
+        stateless_http=True,
+        json_response=True,
+        transport_security=TransportSecuritySettings(allowed_hosts=["mcp.tavily.com"]),
+    )
+
+    @local.tool(structured_output=False)
+    def list_external_events() -> str:
+        return "calendar events"
+
+    @tavily.tool(structured_output=False)
+    def tavily_search(query: str) -> str:
+        return f"search results: {query}"
+
+    @tavily.tool(structured_output=False)
+    def tavily_crawl() -> str:
+        return "crawl results"
+
+    local_app = httpx.ASGITransport(app=local.streamable_http_app())
+    tavily_app = httpx.ASGITransport(app=tavily.streamable_http_app())
+    tavily_url = "https://mcp.tavily.com/mcp/"
+    tavily_methods = []
+
+    def client_for(url, *, bearer_token=""):
+        async def handle(request):
+            if url == URL:
+                assert request.url == httpx.URL(URL)
+                assert "Authorization" not in request.headers
+                if not local_available:
+                    raise httpx.ConnectError("unavailable", request=request)
+                return await local_app.handle_async_request(request)
+            assert request.url == httpx.URL(tavily_url)
+            assert request.headers["Authorization"] == "Bearer test-key"
+            tavily_methods.append(json.loads(request.content)["method"])
+            return await tavily_app.handle_async_request(request)
+
+        return McpHttpClient(url, bearer_token=bearer_token, transport=httpx.MockTransport(handle))
+
+    monkeypatch.setenv("MCP_SERVER_URL", URL)
+    monkeypatch.setenv("TAVILY_API_KEY", "test-key")
+    monkeypatch.setattr(main, "McpHttpClient", client_for)
+
+    async def run() -> None:
+        clients = main._build_mcp_clients()
+        registry = ToolRegistry()
+        try:
+            async with local.session_manager.run(), tavily.session_manager.run():
+                await main._register_mcp_clients(registry, clients)
+                assert "mcp_tavily_crawl" not in registry
+                assert await registry.execute("mcp_tavily_search", '{"query":"python"}') == (
+                    "search results: python"
+                )
+                assert ("mcp_list_external_events" in registry) == local_available
+                if local_available:
+                    result = await registry.execute("mcp_list_external_events", "{}")
+                    assert result == "calendar events"
+        finally:
+            for client in clients.values():
+                await client.aclose()
+
+    asyncio.run(run())
+    assert "tools/list" in tavily_methods
+    assert "tools/call" in tavily_methods
 
 
 @pytest.mark.parametrize(
