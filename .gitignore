@@ -4,5 +4,6 @@ target/
 
 # Python
 core/.venv/
+mcp-server/.venv/
 __pycache__/
 *.egg-info/

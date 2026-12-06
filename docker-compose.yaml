@@ -190,6 +190,26 @@ services:
     networks:
       - backend
 
+  mcp-server:
+    build: ./mcp-server
+    environment:
+      ICS_URL: ${MCP_ICS_URL:-}
+      ICS_TIMEZONE: ${MCP_ICS_TIMEZONE:-UTC}
+    networks:
+      - backend
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import socket; socket.create_connection(('127.0.0.1', 8080), timeout=2).close()",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
   agent-core:
     build: ./core
     init: true
