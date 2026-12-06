@@ -44,6 +44,9 @@ class ToolRegistry:
         cloned._tools = dict(self._tools)
         return cloned
 
+    def __contains__(self, name: str) -> bool:
+        return name in self._tools
+
     def schemas(self) -> list[dict]:
         return [tool.to_schema() for tool in self._tools.values()]
 

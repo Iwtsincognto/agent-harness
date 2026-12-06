@@ -12,6 +12,7 @@ log = logging.getLogger("llm")
 
 MAX_CHAT_FUNCTION_NAME_LENGTH = 64
 CHAT_FUNCTION_NAME = re.compile(rf"[A-Za-z0-9_-]{{1,{MAX_CHAT_FUNCTION_NAME_LENGTH}}}")
+NON_CHAT_FUNCTION_NAME_CHARS = re.compile(r"[^A-Za-z0-9_-]+")
 
 EmbeddingInputType = Literal["search_document", "search_query"]
 
