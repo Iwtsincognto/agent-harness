@@ -123,6 +123,18 @@ services:
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
     networks:
       - backend
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "from urllib.request import urlopen; urlopen('http://127.0.0.1:4000/health/readiness', timeout=2).close()",
+        ]
+      interval: 5s
+      timeout: 3s
+      start_period: 120s
+      retries: 6
     restart: unless-stopped
 
   sandbox-runner:
@@ -238,7 +250,7 @@ services:
       rabbitmq:
         condition: service_healthy
       litellm:
-        condition: service_started
+        condition: service_healthy
       mcp-server:
         condition: service_healthy
       sandbox-runner:

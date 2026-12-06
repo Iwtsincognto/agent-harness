@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 from mcp_server import build_server
+from providers import ical
 from providers.ical import ICalProvider
 
 ICS_URL = "https://example.org/calendar.ics"
@@ -122,5 +123,23 @@ def test_calendar_registration_depends_on_url_and_invalid_ranges_skip_fetch():
                     await provider.list_external_events(invalid_start, "2026-03-30T00:00:00Z")
             with pytest.raises(ValueError, match="must be positive"):
                 await provider.list_external_events("2026-03-30T00:00:00Z", "2026-03-29T00:00:00Z")
+
+    asyncio.run(run())
+
+
+def test_calendar_cancels_stalled_download(monkeypatch):
+    monkeypatch.setattr(ical, "FEED_DOWNLOAD_TIMEOUT", 0.0)
+
+    async def stalled(request):
+        await asyncio.Event().wait()
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(stalled)) as client:
+            provider = ICalProvider(client, ICS_URL, ZoneInfo("UTC"))
+            with pytest.raises(RuntimeError, match="External calendar is unavailable"):
+                await asyncio.wait_for(
+                    provider.list_external_events("2026-03-28T00:00:00Z", "2026-03-29T00:00:00Z"),
+                    timeout=1.0,
+                )
 
     asyncio.run(run())

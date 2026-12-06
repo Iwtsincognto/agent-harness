@@ -18,8 +18,15 @@ class PostgresConversationStore:
             max_size=1,
             timeout=5,
             kwargs={"connect_timeout": 5},
+            configure=self._configure_connection,
             open=False,
         )
+
+    @staticmethod
+    async def _configure_connection(conn: AsyncConnection) -> None:
+        async with conn.transaction():
+            await conn.execute("SET statement_timeout = '5s'")
+            await conn.execute("SET lock_timeout = '2s'")
 
     async def open(self) -> None:
         await self._pool.open(wait=True, timeout=5)

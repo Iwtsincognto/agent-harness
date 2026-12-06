@@ -17,6 +17,9 @@ REPLIES_EXCHANGE = "replies"
 REPLIES_QUEUES = ("replies.telegram", "replies.web")
 
 ATTEMPTS_HEADER = "x-attempts"
+STARTUP_TIMEOUT = 10.0
+PUBLISH_TIMEOUT = 5.0
+TASK_ATTEMPT_TIMEOUT = 300.0
 
 TaskHandler = Callable[[Task], Awaitable[Reply | None]]
 DeadHandler = Callable[[Task], Awaitable[Reply]]
@@ -31,10 +34,11 @@ class Bus:
         self._channel: aio_pika.abc.AbstractChannel | None = None
 
     async def connect(self) -> None:
-        self._connection = await aio_pika.connect_robust(self._url)
-        self._channel = await self._connection.channel()
-        await self._channel.set_qos(prefetch_count=1)
-        await self._declare_topology()
+        async with asyncio.timeout(STARTUP_TIMEOUT):
+            self._connection = await aio_pika.connect_robust(self._url, timeout=STARTUP_TIMEOUT)
+            self._channel = await self._connection.channel()
+            await self._channel.set_qos(prefetch_count=1)
+            await self._declare_topology()
 
     async def close(self) -> None:
         if self._connection is not None and not self._connection.is_closed:
@@ -59,10 +63,11 @@ class Bus:
             await queue.bind(exchange, routing_key="")
 
     async def consume_tasks(self, handler: TaskHandler, dead_handler: DeadHandler) -> None:
-        tasks = await self._channel.get_queue(TASKS_QUEUE)
-        await tasks.consume(functools.partial(self._on_task, handler))
-        dead = await self._channel.get_queue(TASKS_DLQ)
-        await dead.consume(functools.partial(self._on_dead_letter, dead_handler))
+        async with asyncio.timeout(STARTUP_TIMEOUT):
+            tasks = await self._channel.get_queue(TASKS_QUEUE)
+            await tasks.consume(functools.partial(self._on_task, handler))
+            dead = await self._channel.get_queue(TASKS_DLQ)
+            await dead.consume(functools.partial(self._on_dead_letter, dead_handler))
 
     async def _on_task(self, handler: TaskHandler, message: aio_pika.IncomingMessage) -> None:
         try:
@@ -74,7 +79,8 @@ class Bus:
 
         traceparent = child_traceparent((message.headers or {}).get("traceparent"))
         try:
-            reply = await handler(task)
+            async with asyncio.timeout(TASK_ATTEMPT_TIMEOUT):
+                reply = await handler(task)
             if reply is not None:
                 if task.source == "telegram":
                     await self.publish_reply(Reply.user_message(task), traceparent)
@@ -107,23 +113,28 @@ class Bus:
             reply = await dead_handler(task)
             traceparent = child_traceparent((message.headers or {}).get("traceparent"))
             await self.publish_reply(reply, traceparent)
+        except TimeoutError:
+            log.warning("timed out handling dead-lettered task, requeueing it")
+            await asyncio.sleep(self._retry_delay)
+            await message.nack(requeue=True)
+            return
         except Exception:
             log.exception("failed to handle dead-lettered task, dropping it")
-        finally:
-            await message.ack()
+        await message.ack()
 
     async def publish_reply(self, reply: Reply, traceparent: str) -> None:
-        exchange = await self._channel.get_exchange(REPLIES_EXCHANGE)
-        await exchange.publish(
-            aio_pika.Message(
-                body=reply.to_json().encode(),
-                message_id=reply.reply_id,
-                delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
-                content_type="application/json",
-                headers={"traceparent": traceparent},
-            ),
-            routing_key="",
-        )
+        async with asyncio.timeout(PUBLISH_TIMEOUT):
+            exchange = await self._channel.get_exchange(REPLIES_EXCHANGE)
+            await exchange.publish(
+                aio_pika.Message(
+                    body=reply.to_json().encode(),
+                    message_id=reply.reply_id,
+                    delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+                    content_type="application/json",
+                    headers={"traceparent": traceparent},
+                ),
+                routing_key="",
+            )
 
     async def _republish(
         self, message: aio_pika.IncomingMessage, attempts: int | None = None
@@ -138,5 +149,12 @@ class Bus:
             content_type=message.content_type or "application/json",
             headers=headers,
         )
-        await self._channel.default_exchange.publish(body, routing_key=TASKS_QUEUE)
+        try:
+            async with asyncio.timeout(PUBLISH_TIMEOUT):
+                await self._channel.default_exchange.publish(body, routing_key=TASKS_QUEUE)
+        except TimeoutError:
+            log.warning("timed out republishing task %s, requeueing original", message.message_id)
+            await asyncio.sleep(self._retry_delay)
+            await message.nack(requeue=True)
+            return
         await message.ack()

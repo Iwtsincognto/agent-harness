@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal
@@ -12,6 +13,7 @@ from typing_extensions import TypedDict
 logger = logging.getLogger(__name__)
 
 RESULT_LIMIT = 50
+FEED_DOWNLOAD_TIMEOUT = 10.0
 MAX_RANGE = timedelta(days=90)
 
 
@@ -98,7 +100,8 @@ class ICalProvider:
             raise ValueError("Calendar range must be positive and at most 90 days")
 
         try:
-            response = await self._client.get(self._url, follow_redirects=True)
+            async with asyncio.timeout(FEED_DOWNLOAD_TIMEOUT):
+                response = await self._client.get(self._url, follow_redirects=True)
             response.raise_for_status()
             calendar = Calendar.from_ical(response.content)
             occurrences = recurring_ical_events.of(calendar).between(
@@ -123,7 +126,7 @@ class ICalProvider:
             }
         except httpx.HTTPStatusError as exc:
             logger.warning("Calendar feed returned HTTP %s", exc.response.status_code)
-        except httpx.RequestError as exc:
+        except (httpx.RequestError, TimeoutError) as exc:
             logger.warning("Calendar request failed (%s)", type(exc).__name__)
         except (KeyError, TypeError, ValueError, OverflowError):
             logger.warning("Calendar feed returned invalid iCalendar data")

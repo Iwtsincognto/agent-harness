@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 from dataclasses import dataclass
@@ -127,12 +128,17 @@ class Gateway:
         transport: httpx.AsyncBaseTransport | None = None,
         *,
         embedding_model: str | None = None,
+        token_count_timeout: float = 5.0,
+        embedding_timeout: float = 30.0,
     ):
         self._chat_model = chat_model
         self._embedding_model = embedding_model
+        self._chat_timeout = timeout
+        self._token_count_timeout = token_count_timeout
+        self._embedding_timeout = embedding_timeout
         self._client = httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
-            timeout=timeout,
+            timeout=httpx.Timeout(timeout, connect=min(3.0, timeout), pool=min(3.0, timeout)),
             headers={"Authorization": f"Bearer {api_key}"},
             transport=transport,
             event_hooks=outbound_http_hooks("litellm"),
@@ -156,9 +162,12 @@ class Gateway:
             len(tools or ()),
         )
         try:
-            response = await self._client.post(
-                "/chat/completions", json=self._chat_payload(messages, tools),
-            )
+            async with asyncio.timeout(self._chat_timeout):
+                response = await self._client.post(
+                    "/chat/completions", json=self._chat_payload(messages, tools),
+                )
+        except TimeoutError:
+            raise GatewayError("llm chat request timed out") from None
         except httpx.HTTPError as error:
             raise GatewayError(f"llm gateway is unreachable ({type(error).__name__})") from None
         if response.status_code != 200:
@@ -177,9 +186,12 @@ class Gateway:
 
     async def count_input_tokens(self, messages: list[dict], tools: list[dict] | None = None) -> int:
         try:
-            response = await self._client.post(
-                "/utils/token_counter", json=self._chat_payload(messages, tools)
-            )
+            async with asyncio.timeout(self._token_count_timeout):
+                response = await self._client.post(
+                    "/utils/token_counter", json=self._chat_payload(messages, tools)
+                )
+        except TimeoutError:
+            raise GatewayError("llm token counter request timed out") from None
         except httpx.HTTPError:
             raise GatewayError("llm token counter is unreachable") from None
         if response.status_code != 200:
@@ -192,9 +204,12 @@ class Gateway:
 
     async def embed(self, text: str, *, input_type: EmbeddingInputType) -> Embedding:
         try:
-            response = await self._client.post(
-                "/v1/embeddings", json=self._embed_payload(text, input_type)
-            )
+            async with asyncio.timeout(self._embedding_timeout):
+                response = await self._client.post(
+                    "/v1/embeddings", json=self._embed_payload(text, input_type)
+                )
+        except TimeoutError:
+            raise GatewayError("llm embeddings request timed out") from None
         except httpx.HTTPError:
             raise GatewayError("llm embeddings endpoint is unreachable") from None
         if response.status_code != 200:

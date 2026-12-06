@@ -5,14 +5,20 @@ model_list:
   - model_name: main
     litellm_params:
       model: openai/gpt-4o-mini
+      timeout: 100
+      max_retries: 0
       api_key: os.environ/OPENAI_API_KEY
   - model_name: nemotron-chat
     litellm_params:
       model: openrouter/nvidia/nemotron-3.5-lightning:free
+      timeout: 100
+      max_retries: 0
       api_key: os.environ/OPENROUTER_API_KEY
   - model_name: nemotron-embed
     litellm_params:
       model: openrouter/nvidia/nemotron-3.5-embed-1b:free
+      timeout: 25
+      max_retries: 0
       api_key: os.environ/OPENROUTER_API_KEY
       dimensions: 1024
     model_info:
@@ -20,6 +26,9 @@ model_list:
 
 litellm_settings:
   drop_params: true
+
+router_settings:
+  num_retries: 0
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY

@@ -262,3 +262,30 @@ def test_gateway_requires_embedding_model_before_sending_request():
             await gateway.aclose()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("operation", "timeout", "args", "kwargs"),
+    [
+        ("chat", "timeout", ([],), {}),
+        ("count_input_tokens", "token_count_timeout", ([],), {}),
+        ("embed", "embedding_timeout", ("факт",), {"input_type": "search_document"}),
+    ],
+)
+def test_gateway_cancels_stalled_request(operation, timeout, args, kwargs):
+    async def stalled(request):
+        assert request.extensions["timeout"]["connect"] <= 3.0
+        await asyncio.Event().wait()
+
+    async def run():
+        gateway = Gateway(
+            "http://litellm:4000", "k", "main", embedding_model="embed",
+            transport=httpx.MockTransport(stalled), **{timeout: 0.01},
+        )
+        try:
+            with pytest.raises(GatewayError, match="request timed out"):
+                await asyncio.wait_for(getattr(gateway, operation)(*args, **kwargs), timeout=1.0)
+        finally:
+            await gateway.aclose()
+
+    asyncio.run(run())
