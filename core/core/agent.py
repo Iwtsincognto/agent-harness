@@ -49,9 +49,7 @@ class Agent:
 
         return "\n\n".join(prompt_parts), registry
 
-    async def handle(self, task: Task) -> Reply | None:
-        if self._store.is_done(task.task_id):
-            return None
+    async def handle(self, task: Task) -> Reply:
         if not self._store.acquire(task.user_id):
             raise RetryLater(f"task {task.task_id}: user {task.user_id} is busy")
         try:
@@ -83,8 +81,6 @@ class Agent:
                 final = await self._gateway.chat(messages, tools=None)
                 answer = final.content or MAX_STEPS_MESSAGE
 
-            reply = Reply.answer(task, answer or "модель вернула пустой ответ")
-            self._store.mark_done(task.task_id)
-            return reply
+            return Reply.answer(task, answer or "модель вернула пустой ответ")
         finally:
             self._store.release(task.user_id)

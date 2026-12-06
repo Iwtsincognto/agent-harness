@@ -12,7 +12,7 @@
 - `core/fs.py` — `Workspace` (изоляция путей внутри `AGENT_WORKSPACE`, блокировка `..` и симлинков наружу, лимит размера файла `2 MiB` и общая квота каталога `AGENT_MAX_WORKSPACE_BYTES = 256 MiB`) и инструменты `read_file`, `write_file`, `edit_file`, `list_dir`, `read_skill`.
 - `core/standards.py` — иерархический поиск `AGENTS.md` (от корня к подпапке) и парсинг `SKILL.md` (YAML frontmatter, поиск в `skills/`, `.agents/skills/`, `AGENT_SKILLS_DIR`).
 - `core/sandbox.py` — протокол `ShellExecutor`, HTTP-клиент `SandboxClient` к `sandbox-runner`, кроссплатформенный `LocalShell` (Linux/macOS/PowerShell 7+, гарантированное убийство группы процессов после завершения команды) и инструменты `run_shell`, `system_info`.
-- `core/store.py` — ограниченный по размеру in-memory FIFO-дедуп по `task_id` (`DEFAULT_MAX_DONE = 10_000`, в M4 переезжает в Postgres с уникальным ключом `task_id`) и in-memory лок по `user_id` (согласно корневому `AGENT.md`).
+- `core/store.py` — блокировка по `user_id` в памяти процесса.
 - `core/trace.py` — генерация дочернего W3C `traceparent` с сохранением `trace_id`.
 
 ## Инварианты и контракты

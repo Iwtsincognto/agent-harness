@@ -55,17 +55,6 @@ def test_agent_answers_through_gateway():
     assert gateway.calls[0]["tools"] is None
 
 
-def test_agent_dedups_same_task():
-    agent = Agent(FakeGateway(), Store())
-    task = make_task()
-
-    first = asyncio.run(agent.handle(task))
-    second = asyncio.run(agent.handle(task))
-
-    assert first is not None
-    assert second is None
-
-
 def test_agent_busy_user_raises_retry_later():
     store = Store()
     store.acquire(123)
@@ -82,8 +71,6 @@ def test_agent_gateway_failure_keeps_task_retriable():
 
     with pytest.raises(GatewayError):
         asyncio.run(agent.handle(task))
-
-    assert not store.is_done(task.task_id)
 
     healed = Agent(FakeGateway(answer="поправился"), store)
     reply = asyncio.run(healed.handle(task))
