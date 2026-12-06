@@ -11,6 +11,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
 from providers import ToolProvider
+from providers.github import GitHubProvider
 from providers.ical import ICalProvider
 from providers.scheduler import (
     PostgresReminderStore,
@@ -23,15 +24,15 @@ log = logging.getLogger("outbound_http")
 server_log = logging.getLogger("mcp_server")
 
 
-async def _log_feed_request(request: httpx.Request) -> None:
+async def _log_request(request: httpx.Request) -> None:
     request.extensions["outbound_started"] = monotonic()
-    log.info("calendar -> %s %s", request.method, request.url.host)
+    log.info("-> %s %s", request.method, request.url.host)
 
 
-async def _log_feed_response(response: httpx.Response) -> None:
+async def _log_response(response: httpx.Response) -> None:
     request = response.request
     log.info(
-        "calendar <- %s %s status=%d elapsed_ms=%.0f",
+        "<- %s %s status=%d elapsed_ms=%.0f",
         request.method,
         request.url.host,
         response.status_code,
@@ -84,11 +85,12 @@ async def run() -> None:
 
         async with httpx.AsyncClient(
             timeout=10,
-            event_hooks={"request": [_log_feed_request], "response": [_log_feed_response]},
+            event_hooks={"request": [_log_request], "response": [_log_response]},
         ) as client:
             server = build_server(
                 [
                     ICalProvider(client, ics_url, ZoneInfo(ics_timezone)),
+                    GitHubProvider(client),
                     SchedulerProvider(store, ZoneInfo(scheduler_timezone)),
                 ]
             )
