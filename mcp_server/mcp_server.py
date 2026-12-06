@@ -10,20 +10,21 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
 from providers import ToolProvider
+from providers.github import GitHubProvider
 from providers.ical import ICalProvider
 
 log = logging.getLogger("outbound_http")
 
 
-async def _log_feed_request(request: httpx.Request) -> None:
+async def _log_request(request: httpx.Request) -> None:
     request.extensions["outbound_started"] = monotonic()
-    log.info("calendar -> %s %s", request.method, request.url.host)
+    log.info("-> %s %s", request.method, request.url.host)
 
 
-async def _log_feed_response(response: httpx.Response) -> None:
+async def _log_response(response: httpx.Response) -> None:
     request = response.request
     log.info(
-        "calendar <- %s %s status=%d elapsed_ms=%.0f",
+        "<- %s %s status=%d elapsed_ms=%.0f",
         request.method, request.url.host, response.status_code,
         (monotonic() - request.extensions["outbound_started"]) * 1000,
     )
@@ -49,10 +50,11 @@ async def run() -> None:
     ics_url = os.getenv("ICS_URL", "").strip()
     ics_timezone = os.getenv("ICS_TIMEZONE", "").strip() or "UTC"
     async with httpx.AsyncClient(
-        timeout=10, event_hooks={"request": [_log_feed_request], "response": [_log_feed_response]}
+        timeout=10, event_hooks={"request": [_log_request], "response": [_log_response]}
     ) as client:
         server = build_server([
             ICalProvider(client, ics_url, ZoneInfo(ics_timezone)),
+            GitHubProvider(client),
         ])
         await server.run_streamable_http_async()
 
