@@ -42,7 +42,8 @@ LLM-шлюз в цикле с нативным tool calling и публикуе�
 | `RABBITMQ_URL` | `amqp://agent:agent@rabbitmq:5672/%2F` | адрес RabbitMQ |
 | `LLM_BASE_URL` | `http://litellm:4000` | адрес LLM-шлюза |
 | `LLM_API_KEY` | — | ключ шлюза (master key LiteLLM) |
-| `LLM_MODEL` | `main` | имя модели из `litellm.config.yaml` |
+| `CHAT_MODEL` | — | обязательное имя чат-модели из `litellm.config.yaml` (`main` для GPT-4o mini) |
+| `EMBEDDING_MODEL` | — | имя модели эмбеддингов для подключения долговременной памяти |
 | `AGENT_WORKSPACE` | `.` | корневой каталог для инструментов ФС |
 | `AGENT_MAX_WORKSPACE_BYTES` | `268435456` | квота объёма каталога workspace (байт) |
 | `AGENT_SKILLS_DIR` | — | дополнительные папки со скиллами (через `:`) |
@@ -62,8 +63,8 @@ cp .env.example .env  # заполнить ключи
 docker compose up --build
 ```
 
-Модель и провайдер настраиваются в `litellm.config.yaml`, код ядра при
-смене модели не меняется.
+Модели и провайдеры настраиваются в `litellm.config.yaml`. Для запуска через Compose
+задайте обязательные имена моделей в `.env` через `CORE_CHAT_MODEL` и `CORE_EMBEDDING_MODEL`.
 
 ## Тесты
 

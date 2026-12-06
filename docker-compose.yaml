@@ -119,7 +119,8 @@ services:
     environment:
       DATABASE_URL: postgresql://litellm:${LITELLM_POSTGRES_PASSWORD}@postgres:5432/litellm
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY is required}
-      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
     networks:
       - backend
     restart: unless-stopped
@@ -225,7 +226,8 @@ services:
       CORE_DATABASE_URL: postgresql://agent_core:${CORE_POSTGRES_PASSWORD}@postgres:5432/agent_core
       LLM_BASE_URL: http://litellm:4000
       LLM_API_KEY: ${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY is required}
-      LLM_MODEL: ${LLM_MODEL:-main}
+      CHAT_MODEL: ${CORE_CHAT_MODEL:?CORE_CHAT_MODEL is required}
+      EMBEDDING_MODEL: ${CORE_EMBEDDING_MODEL:?CORE_EMBEDDING_MODEL is required}
       AGENT_WORKSPACE: /workspace
       AGENT_MAX_WORKSPACE_BYTES: "268435456"
       SANDBOX_URL: http://sandbox-runner:8090

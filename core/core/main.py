@@ -17,9 +17,11 @@ log = logging.getLogger("main")
 DEAD_MESSAGE = "не смог обработать задачу, попробуй повторить позже"
 
 
-def env(name: str, default: str) -> str:
-    value = os.environ.get(name)
-    return default if value is None or value == "" else value
+def env(name: str, default: str | None = None) -> str:
+    value = os.environ.get(name) or default
+    if value is None:
+        raise RuntimeError(f"{name} is required")
+    return value
 
 
 def _extra_skill_dirs() -> list[Path]:
@@ -57,7 +59,7 @@ async def run() -> None:
     gateway = Gateway(
         base_url=env("LLM_BASE_URL", "http://litellm:4000"),
         api_key=env("LLM_API_KEY", ""),
-        model=env("LLM_MODEL", "main"),
+        model=env("CHAT_MODEL"),
     )
     agent = Agent(
         gateway,

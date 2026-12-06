@@ -22,7 +22,8 @@
 - **Безопасность**: не логировать текст пользовательских сообщений и секреты; контейнер `agent-core` запускается с `init: true`, `user: "1000:1000"`, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, cgroups-лимитами и `ulimits`; файловые операции не выходят за `AGENT_WORKSPACE` и ограничены по размеру файла и общей квоте workspace; shell по умолчанию выключен без `SANDBOX_URL` или явного `SANDBOX_MODE=local`.
 
 ## Переменные окружения
-- `RABBITMQ_URL`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` (по умолчанию `main`)
+- `RABBITMQ_URL`, `LLM_BASE_URL`, `LLM_API_KEY`, `CHAT_MODEL` (обязательна)
+- `EMBEDDING_MODEL` передаётся через Compose для подключения долговременной памяти. Compose требует `CORE_CHAT_MODEL` и `CORE_EMBEDDING_MODEL`.
 - `AGENT_WORKSPACE` (в Docker `/workspace`), `AGENT_MAX_WORKSPACE_BYTES` (`268435456`), `AGENT_SKILLS_DIR`, `AGENT_MAX_STEPS` (`12`), `AGENT_SYSTEM_PROMPT`, `LOG_LEVEL`
 - `SANDBOX_URL` (в Docker `http://sandbox-runner:8090`), `SANDBOX_TOKEN`, `SANDBOX_MODE` (`local` только для dev)
 
