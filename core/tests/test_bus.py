@@ -2,6 +2,7 @@ import asyncio
 import json
 
 import aio_pika
+import pytest
 
 from core.bus import ATTEMPTS_HEADER, REPLIES_EXCHANGE, TASKS_DLQ, TASKS_QUEUE, Bus
 from core.errors import RetryLater
@@ -184,10 +185,15 @@ def test_on_task_dedup_none_acks_without_publish():
     assert ch.exchanges[REPLIES_EXCHANGE].published == []
 
 
-def test_on_task_drops_malformed_json():
+@pytest.mark.parametrize(
+    "body",
+    [b"{broken", json.dumps(dict(json.loads(TASK_PAYLOAD), text="before\x00after")).encode()],
+    ids=["invalid-json", "null-character"],
+)
+def test_on_task_drops_malformed_input(body):
     bus, ch = _make_bus()
     called = []
-    msg = FakeMessage(body=b"{broken")
+    msg = FakeMessage(body=body)
 
     async def handler(task: Task):
         called.append(task)
@@ -197,6 +203,7 @@ def test_on_task_drops_malformed_json():
     assert msg.acked is True
     assert called == []
     assert ch.exchanges[REPLIES_EXCHANGE].published == []
+    assert ch.default_exchange.published == []
 
 
 def test_on_task_retry_later_republishes_preserving_metadata():

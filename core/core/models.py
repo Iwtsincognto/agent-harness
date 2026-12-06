@@ -38,8 +38,11 @@ class Task:
                 raise ValueError(f"task is missing field {field}")
         if data["source"] not in SOURCES:
             raise ValueError(f"unknown source: {data['source']}")
-        if not isinstance(data["text"], str) or not data["text"]:
+        text = data["text"]
+        if not isinstance(text, str) or not text:
             raise ValueError("task text is empty")
+        if "\x00" in text:
+            raise ValueError("task text contains a null character")
         raw_user_id = data["user_id"]
         if isinstance(raw_user_id, bool) or not isinstance(raw_user_id, int):
             raise TypeError("task user_id must be an integer")
@@ -51,7 +54,7 @@ class Task:
             task_id=data["task_id"],
             user_id=raw_user_id,
             source=data["source"],
-            text=data["text"],
+            text=text,
             created_at=datetime.fromisoformat(data["created_at"]),
         )
 
@@ -88,15 +91,15 @@ class Reply:
         )
 
     @classmethod
-    def answer(cls, task: Task, text: str) -> "Reply":
+    def answer(cls, task: Task, text: str, *, created_at: datetime | None = None) -> "Reply":
         return cls(
-            reply_id=str(uuid.uuid4()),
+            reply_id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"agent-harness:answer:{task.task_id.lower()}")),
             task_id=task.task_id,
             user_id=task.user_id,
             origin=task.source,
             type="answer",
             text=text,
-            created_at=_now(),
+            created_at=created_at if created_at is not None else _now(),
         )
 
     @classmethod
