@@ -3,34 +3,57 @@
 Модуль `agent-core`: Python 3.11+, ядро персонального ИИ-ассистента без агентских фреймворков.
 
 ## Структура модуля
-- `core/main.py` — точка входа, чтение env, сборка `Workspace`, `ShellExecutor`, `Gateway`, `Agent`, `Bus`.
-- `core/bus.py` — клиент RabbitMQ (`aio-pika`): консьюм `agent.tasks` и `agent.tasks.dlq`, публикация в fanout `replies` (для задач с `source=telegram` перед `answer` публикуется `user_message`), 3 попытки (заголовок `x-attempts`) → DLQ, проброс W3C `traceparent`.
-- `core/models.py` — `Task` и `Reply` (`answer`, `user_message`, `error`, `reminder`; строго по `bot/contract/task.schema.json` и `bot/contract/reply.schema.json`, `CONTRACT_VERSION = 1`).
-- `core/llm.py` — `Gateway`, `LLMResponse`, `ToolCall`, `Usage`; все вызовы LLM идут только через LiteLLM Proxy (`/chat/completions`).
-- `core/agent.py` — самописный цикл нативного tool calling (`max_steps` + финальный проход без тулов при исчерпании лимита).
+
+- `core/main.py` — точка входа, чтение env, сборка `Workspace`, `ShellExecutor`, `Gateway`, `PostgresConversationStore`, `Agent` и `Bus`. Управляет запуском и закрытием пула PostgreSQL и подключения к RabbitMQ.
+- `core/bus.py` — клиент RabbitMQ (`aio-pika`): консьюм `agent.tasks` и `agent.tasks.dlq`, публикация в fanout `replies` (`user_message` перед `answer` для Telegram), 3 попытки (заголовок `x-attempts`) → DLQ, проброс W3C `traceparent`.
+- `core/models.py` — `Task` и `Reply` (строго по `bot/contract/task.schema.json` и `bot/contract/reply.schema.json`, `CONTRACT_VERSION = 1`).
+- `core/llm.py` — HTTP-клиент LiteLLM Proxy. Генерация идёт через `/chat/completions`, оценка входных токенов через `/utils/token_counter`, эмбеддинги через `/v1/embeddings`.
+- `core/agent.py` — сборка запроса, проверка бюджета и сжатие истории перед первым вызовом модели. Цикл инструментов ограничен `max_steps` и завершается проходом без инструментов при исчерпании лимита.
 - `core/tools.py` — `Tool`, `ToolError`, `ToolRegistry` (JSON-схемы, парсинг аргументов, обрезка длинного вывода, возврат ошибок модели строкой).
-- `core/fs.py` — `Workspace` (изоляция путей внутри `AGENT_WORKSPACE`, блокировка `..` и симлинков наружу, лимит размера файла `2 MiB` и общая квота каталога `AGENT_MAX_WORKSPACE_BYTES = 256 MiB`) и инструменты `read_file`, `write_file`, `edit_file`, `list_dir`, `read_skill`.
+- `core/mcp.py` — интерфейс `McpClient` и клиент Streamable HTTP на MCP SDK 1.x поверх `httpx`. При старте загружает все страницы `tools/list` и регистрирует инструменты в базовом `ToolRegistry`. Для каждого запроса агент копирует базовый реестр и добавляет встроенные инструменты.
+- `core/fs.py` — `Workspace` (изоляция путей внутри `AGENT_WORKSPACE`, блокировка `..` и симлинков наружу, лимит размера файла 2 МиБ и квота каталога `AGENT_MAX_WORKSPACE_BYTES`, по умолчанию 256 МиБ) и инструменты `read_file`, `write_file`, `edit_file`, `list_dir`, `read_skill`.
 - `core/standards.py` — иерархический поиск `AGENTS.md` (от корня к подпапке) и парсинг `SKILL.md` (YAML frontmatter, поиск в `skills/`, `.agents/skills/`, `AGENT_SKILLS_DIR`).
-- `core/sandbox.py` — протокол `ShellExecutor`, HTTP-клиент `SandboxClient` к `sandbox-runner`, кроссплатформенный `LocalShell` (Linux/macOS/PowerShell 7+, гарантированное убийство группы процессов после завершения команды) и инструменты `run_shell`, `system_info`.
-- `core/store.py` — ограниченный по размеру in-memory FIFO-дедуп по `task_id` (`DEFAULT_MAX_DONE = 10_000`, в M4 переезжает в Postgres с уникальным ключом `task_id`) и in-memory лок по `user_id` (согласно корневому `AGENT.md`).
+- `core/sandbox.py` — протокол `ShellExecutor`, HTTP-клиент `SandboxClient` к `sandbox-runner`, кроссплатформенный `LocalShell` (Linux/macOS/PowerShell 7+, завершение группы процессов после команды) и инструменты `run_shell`, `system_info`.
+- `core/history.py` — обязательный интерфейс `ChatHistory` и типы `ChatMessage`, `ChatSummary`, `Context`. Контекст содержит опциональное резюме и реплики после `through_message_no`.
+- `core/embedding.py` — неизменяемый тип `Embedding`, который проверяет размерность и значения вектора.
+- `core/memory.py` — интерфейс `MemoryStore` и инструменты `save_memory` и `search_memory`. Идентификатор пользователя берётся из текущей задачи.
+- `core/postgres_store.py` — реализация истории и долговременной памяти с общим пулом на одно соединение. Сохраняет вопрос и ответ одной транзакцией и восстанавливает готовый ответ по `task_id` при повторной доставке.
+- `core/compaction.py` — выбирает порцию завершённых пар для сжатия, оставляет две свежие пары целиком и включает предыдущее резюме в запрос на сжатие. Агент обрабатывает до трёх порций за одну попытку обработки задачи.
+- `migrations/` — SQL-миграции golang-migrate. Сервис `core-migrate` применяет их перед запуском ядра.
+- `core/store.py` — лок по `user_id` в памяти процесса.
 - `core/trace.py` — генерация дочернего W3C `traceparent` с сохранением `trace_id`.
 
 ## Инварианты и контракты
+
 - **Шина RabbitMQ**: источник истины — `bot/contract/CONTRACT.md`. Аргументы очередей (`agent.tasks` с DLX `""` → `agent.tasks.dlq`, fanout `replies`, `replies.telegram`, `replies.web`) должны совпадать во всех сервисах. Если `replies.web` получит TTL со стороны веб-бэкенда, обновить `REPLIES_QUEUES` в `core/bus.py` синхронно.
 - **LLM-шлюз**: прямые вызовы провайдеров запрещены. Все модели настраиваются в `core/litellm.config.yaml`, код общается только с `LLM_BASE_URL`.
-- **Без агентских библиотек**: зависимости в `core/pyproject.toml` ограничены транспортом (`aio-pika`, `httpx`, позже клиенты БД/Redis/OTel).
-- **Безопасность**: не логировать текст пользовательских сообщений и секреты; контейнер `agent-core` запускается с `init: true`, `user: "1000:1000"`, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, cgroups-лимитами и `ulimits`; файловые операции не выходят за `AGENT_WORKSPACE` и ограничены по размеру файла и общей квоте workspace; shell по умолчанию выключен без `SANDBOX_URL` или явного `SANDBOX_MODE=local`.
+- **Имена инструментов**. `ToolRegistry` сохраняет первый инструмент с данным именем и пишет предупреждение при повторной регистрации. Префикс `mcp_` зарезервирован для псевдонимов MCP в запросах к модели. При совпадении имён ядро пробует до 64 суффиксов (`_2` … `_65`) в пределах лимита имени в 64 символа. Пустые имена, имена целиком из недопустимых символов и имена без свободного псевдонима пропускаются с предупреждением. Для `tools/call` ядро использует исходное имя с сервера.
+- **Вызовы MCP**. Для каждого вызова открывается сессия. Ядро читает страницы `tools/list` до нужного инструмента, чтобы SDK загрузил схему результата до `tools/call`. Если список недоступен или инструмент исчез, ядро возвращает ошибку до вызова. Результат передаётся модели через `ToolRegistry` как текст или сериализованный JSON. Для локального `mcp-server` (`forward_user_id=True`) ядро передаёт `user_id` текущей задачи в MCP `_meta`, а во внешние серверы (Tavily) `user_id` не отправляется.
+- **История**. Полный текст диалога хранится в `messages`. Резюме и его граница обновляются вместе в `chat_summaries`. Обновление проверяет прежнюю границу и допускает только её продвижение. При конфликте агент перечитывает контекст из PostgreSQL. В запросе к модели резюме идёт отдельным `user`-сообщением, а системный промпт указывает обращаться с ним как со справочным материалом.
+- **Долговременная память**. `save_memory` сохраняет запрошенные факты длиной до 1000 символов в `memories` вместе с `vector(1024)`. Промпт просит сохранять факты на языке пользователя и дословно передавать имена, кодовые слова и эмодзи. `search_memory` принимает запрос до 300 символов и возвращает до пяти ближайших фактов пользователя по косинусному расстоянию. Оба инструмента обрезают пробелы по краям и отклоняют пустые строки и `\x00` перед вызовом LiteLLM. Запись сериализуется по `user_id`, повторное сохранение того же текста не создаёт дубликат.
+- **Бюджет контекста**. Перед сохранением резюме ядро пересчитывает токены полного запроса с этим резюме и теми же схемами инструментов. Ядро сохраняет резюме только при уменьшении числа токенов. Если число токенов осталось прежним, выросло или его не удалось подсчитать, ядро отправляет запрос с текущим контекстом. Если после трёх порций сжатия запрос всё ещё превышает `AGENT_INPUT_TOKEN_BUDGET`, ядро отправляет его с последним сохранённым резюме и свежими репликами. Если шлюз отклоняет запрос, при повторной доставке ядро загружает сохранённое резюме. После трёх неудачных попыток обработки задача уходит в `agent.tasks.dlq`, а ядро публикует ответ с ошибкой.
+- **Зависимости**. `aio-pika` для RabbitMQ, `httpx` для HTTP, `mcp` для протокола MCP и `psycopg` с пулом для PostgreSQL.
+- **Безопасность**: не логировать текст пользовательских сообщений и секреты; контейнер `agent-core` запускается с `init: true`, `user: "1000:1000"`, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, cgroups-лимитами и `ulimits`; файловые операции не выходят за `AGENT_WORKSPACE` и ограничены по размеру файла и общей квоте каталога; shell по умолчанию выключен без `SANDBOX_URL` или явного `SANDBOX_MODE=local`.
 
 ## Переменные окружения
-- `RABBITMQ_URL`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` (по умолчанию `main`)
+
+- `RABBITMQ_URL`, `LLM_BASE_URL`, `LLM_API_KEY`. `CHAT_MODEL` и `EMBEDDING_MODEL` обязательны. Compose передаёт их из `CORE_CHAT_MODEL` и `CORE_EMBEDDING_MODEL`.
+- `CORE_DATABASE_URL` — обязательный URL PostgreSQL для истории, резюме и долговременной памяти. Compose собирает его с `CORE_POSTGRES_PASSWORD`.
+- `MCP_SERVER_URL` — опциональный адрес локального сервера. Compose по умолчанию передаёт `http://mcp-server:8080/mcp`.
+- `TAVILY_API_KEY` — включает второй MCP-клиент с Bearer-авторизацией к `https://mcp.tavily.com/mcp/`. Из Tavily регистрируется только инструмент поиска. Ошибка обнаружения одного сервера сохраняет доступ к остальным инструментам. Для обновления каталогов нужно перезапустить ядро.
+- `AGENT_INPUT_TOKEN_BUDGET` — порог сжатия перед первым вызовом модели (по умолчанию `24000` токенов).
 - `AGENT_WORKSPACE` (в Docker `/workspace`), `AGENT_MAX_WORKSPACE_BYTES` (`268435456`), `AGENT_SKILLS_DIR`, `AGENT_MAX_STEPS` (`12`), `AGENT_SYSTEM_PROMPT`, `LOG_LEVEL`
 - `SANDBOX_URL` (в Docker `http://sandbox-runner:8090`), `SANDBOX_TOKEN`, `SANDBOX_MODE` (`local` только для dev)
 
 ## Точки расширения (M4–M5)
-- **M4 (память и compaction)**: дедуп `task_id` переезжает в Postgres (таблица обработанных задач с уникальным ключом `task_id`), история и долгая память с `pgvector` — в Postgres, Redis используется **только** для кэша краткосрочного контекста (`ctx:user:{id}`), блокировка по `user_id` остаётся в памяти ядра (при масштабировании — `pg_advisory_lock`); добавить compaction в `agent.py`.
-- **M5 (MCP, скиллы, наблюдаемость)**: регистрировать новые тулы через `ToolRegistry` в `agent.py`/`main.py`; подключить OTel SDK поверх `traceparent`.
+
+- **M4 (память и цикл инструментов)**. Перенести блокировки пользователей в Redis. Перед повторными вызовами модели проверять общий бюджет запроса и при необходимости сокращать вывод инструментов. Сжатие истории из PostgreSQL применяется при подготовке первого вызова модели.
+- **M5 (MCP, скиллы, наблюдаемость)**. Локальный `mcp-server` предоставляет чтение внешнего календаря при заданном `MCP_ICS_URL` в Compose. Для поиска ядро подключается к облачному MCP Tavily. Открытые пункты — GitHub, личный календарь и OTel SDK поверх `traceparent`.
 
 ## Проверка
+
+Тесты ядра запускаются без Docker. `tests/test_agent.py` проверяет цикл агента с подменами шлюза и хранилища. `tests/test_compaction.py` проверяет выбор границ и ответы модели при сжатии. `tests/test_mcp.py` проверяет обнаружение, псевдонимы, вызовы и ошибки MCP через тестовый сервер в процессе и подмену HTTP-транспорта. HTTP-тесты песочницы открывают локальный порт, а проверка `prctl` и `/proc` запускается только на Linux.
+
 ```bash
 cd core
 .venv/bin/python -m pytest -v

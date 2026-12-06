@@ -61,6 +61,20 @@ def test_reply_answer_roundtrip():
     assert data["reply_id"]
 
 
+def test_task_rejects_null_character():
+    with pytest.raises(ValueError, match="task text contains a null character"):
+        Task.from_json(json.dumps(dict(TASK, text="before\x00after")))
+
+
+def test_reply_answer_reuses_identity_and_timestamp_on_replay():
+    task = Task.from_json(json.dumps(TASK))
+    original = Reply.answer(task, "answer")
+    replay = Reply.answer(task, original.text, created_at=original.created_at)
+
+    assert replay == original
+    assert Reply.user_message(task).reply_id != original.reply_id
+
+
 def test_reply_error_and_reminder():
     task = Task.from_json(json.dumps(TASK))
     user_msg = Reply.user_message(task)
