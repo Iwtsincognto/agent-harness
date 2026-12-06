@@ -63,6 +63,12 @@ def test_reply_answer_roundtrip():
 
 def test_reply_error_and_reminder():
     task = Task.from_json(json.dumps(TASK))
+    user_msg = Reply.user_message(task)
+    assert user_msg.type == "user_message"
+    assert user_msg.origin == "telegram"
+    assert user_msg.task_id == task.task_id
+    assert user_msg.text == task.text
+
     error = Reply.error(task, "упало")
     assert error.type == "error"
     assert error.origin == "telegram"

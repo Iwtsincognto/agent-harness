@@ -100,6 +100,18 @@ class Reply:
         )
 
     @classmethod
+    def user_message(cls, task: Task) -> "Reply":
+        return cls(
+            reply_id=str(uuid.uuid4()),
+            task_id=task.task_id,
+            user_id=task.user_id,
+            origin=task.source,
+            type="user_message",
+            text=task.text,
+            created_at=_now(),
+        )
+
+    @classmethod
     def error(cls, task: Task, text: str) -> "Reply":
         return cls(
             reply_id=str(uuid.uuid4()),

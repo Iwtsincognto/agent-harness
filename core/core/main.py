@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .agent import DEFAULT_MAX_STEPS, DEFAULT_SYSTEM_PROMPT, Agent
 from .bus import Bus
-from .fs import Workspace
+from .fs import DEFAULT_MAX_WORKSPACE_BYTES, Workspace
 from .llm import Gateway
 from .models import Reply, Task
 from .sandbox import LocalShell, SandboxClient, ShellExecutor
@@ -44,7 +44,14 @@ async def run() -> None:
 
     workspace_dir = Path(env("AGENT_WORKSPACE", ".")).resolve()
     workspace_dir.mkdir(parents=True, exist_ok=True)
-    workspace = Workspace(workspace_dir, extra_skill_dirs=_extra_skill_dirs())
+    max_workspace_bytes = int(
+        env("AGENT_MAX_WORKSPACE_BYTES", str(DEFAULT_MAX_WORKSPACE_BYTES))
+    )
+    workspace = Workspace(
+        workspace_dir,
+        extra_skill_dirs=_extra_skill_dirs(),
+        max_workspace_bytes=max_workspace_bytes,
+    )
     shell = _build_shell(workspace_dir)
 
     gateway = Gateway(

@@ -1,3 +1,4 @@
+import os
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -26,6 +27,7 @@ DEFAULT_MAX_READ_LINES = 400
 DEFAULT_TREE_DEPTH = 3
 DEFAULT_TREE_ENTRIES = 200
 DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024
+DEFAULT_MAX_WORKSPACE_BYTES = 256 * 1024 * 1024
 
 
 class Workspace:
@@ -34,10 +36,43 @@ class Workspace:
         root: Path | str,
         extra_skill_dirs: Sequence[Path | str] = (),
         max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+        max_workspace_bytes: int = DEFAULT_MAX_WORKSPACE_BYTES,
     ):
         self.root = Path(root).resolve()
         self.extra_skill_dirs = tuple(Path(d).resolve() for d in extra_skill_dirs)
         self.max_file_bytes = max_file_bytes
+        self.max_workspace_bytes = max_workspace_bytes
+
+    def _workspace_size_bytes(self) -> int:
+        total = 0
+        stack = [self.root]
+        while stack:
+            current = stack.pop()
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(Path(entry.path))
+                            elif entry.is_file(follow_symlinks=False):
+                                total += entry.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return total
+
+    def _check_workspace_quota(self, target: Path, new_bytes: int) -> None:
+        existing = target.stat().st_size if target.is_file() else 0
+        if new_bytes <= existing:
+            return
+        projected = self._workspace_size_bytes() - existing + new_bytes
+        if projected > self.max_workspace_bytes:
+            raise ToolError(
+                f"workspace quota exceeded ({projected} bytes, limit {self.max_workspace_bytes} bytes)"
+            )
 
     def resolve(self, rel_path: str) -> Path:
         if not isinstance(rel_path, str) or not rel_path.strip():
@@ -136,6 +171,7 @@ class Workspace:
         resolved = self.resolve(path)
         if resolved.exists() and resolved.is_dir():
             raise ToolError(f"cannot overwrite directory: {path}")
+        self._check_workspace_quota(resolved, raw_bytes)
         resolved.parent.mkdir(parents=True, exist_ok=True)
         resolved.write_text(content, encoding="utf-8")
         line_count = len(content.splitlines())
@@ -183,6 +219,7 @@ class Workspace:
             raise ToolError(
                 f"edited file too large ({updated_bytes} bytes, limit {self.max_file_bytes} bytes)"
             )
+        self._check_workspace_quota(resolved, updated_bytes)
         resolved.write_text(updated, encoding="utf-8")
         replaced = count if replace_all else 1
         return f"edited {path} ({replaced} replacement{'s' if replaced != 1 else ''})"

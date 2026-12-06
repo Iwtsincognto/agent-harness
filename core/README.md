@@ -14,8 +14,7 @@ LLM-шлюз в цикле с нативным tool calling и публикуе�
    если модель запрашивает инструменты (`read_file`, `write_file`, `edit_file`,
    `list_dir`, `read_skill`, `run_shell`, `system_info`), выполняем их и
    возвращаем результат обратно в контекст
-6. публикуем итоговый ответ один раз в fanout exchange `replies` — бот и веб
-   получают каждый свою копию (`replies.telegram`, `replies.web`)
+6. для задач с `source=telegram` публикуем `type=user_message`, затем публикуем итоговый ответ `type=answer` в fanout exchange `replies` — бот и веб получают каждый свою копию (`replies.telegram`, `replies.web`)
 7. снимаем лок, подтверждаем сообщение (ack)
 
 Если задача падает, ядро пробует её ещё два раза, после третьей неудачи
@@ -45,6 +44,7 @@ LLM-шлюз в цикле с нативным tool calling и публикуе�
 | `LLM_API_KEY` | — | ключ шлюза (master key LiteLLM) |
 | `LLM_MODEL` | `main` | имя модели из `litellm.config.yaml` |
 | `AGENT_WORKSPACE` | `.` | корневой каталог для инструментов ФС |
+| `AGENT_MAX_WORKSPACE_BYTES` | `268435456` | квота объёма каталога workspace (байт) |
 | `AGENT_SKILLS_DIR` | — | дополнительные папки со скиллами (через `:`) |
 | `AGENT_MAX_STEPS` | `12` | лимит итераций цикла tool calling |
 | `SANDBOX_URL` | — | адрес `sandbox-runner` (в docker compose `http://sandbox-runner:8090`) |
@@ -76,8 +76,7 @@ uv venv .venv && uv pip install -e ".[dev]"
 
 ## Что дальше
 
-- M4: context window, compaction, Redis для локов/дедупа/контекста, Postgres + pgvector для долгой памяти
-- M5: MCP-серверы и скиллы (напоминания, GitHub, поиск, календари)
+- M4: context window, compaction, Postgres + pgvector (история, долгая память, таблица дедупа с уникальным ключом по `task_id`), Redis только как кэш краткосрочного контекста `ctx:user:{id}`
+- M5: MCP-серверы и скиллы (напоминания, GitHub, поиск, календари), сквозной OTel-трейсинг
 
-Сейчас дедуп и локи живут в памяти процесса (см. `core/store.py`), в M4
-переедут в Redis без изменения остального кода: интерфейс `Store` тот же.
+Сейчас дедуп (ограниченный FIFO-кэш на `10_000` задач) и пер-юзерные блокировки живут в памяти процесса (см. `core/store.py`); в M4 дедуп переедет в Postgres, а блокировка по пользователю останется в памяти ядра (как зафиксировано в корневом `AGENT.md`).

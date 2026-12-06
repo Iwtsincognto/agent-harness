@@ -5,6 +5,8 @@ import os
 import platform
 import shutil
 import signal
+import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -75,27 +77,38 @@ def detect_shell(system: str | None = None, which=shutil.which) -> tuple[str, li
     return "sh", ["/bin/sh", "-c"]
 
 
-async def _read_stream_bounded(stream: asyncio.StreamReader | None, limit: int) -> str:
-    if stream is None:
-        return ""
+def _drain_stream_bounded(stream, limit: int, out: list[str]) -> None:
     chunks: list[bytes] = []
     kept = 0
     dropped = 0
-    while True:
-        chunk = await stream.read(4096)
-        if not chunk:
-            break
-        if kept < limit:
-            take = min(len(chunk), limit - kept)
-            chunks.append(chunk[:take])
-            kept += take
-            dropped += len(chunk) - take
-        else:
-            dropped += len(chunk)
-    text = b"".join(chunks).decode("utf-8", errors="replace")
-    if dropped > 0:
-        text = f"{text}\n... [truncated {dropped} bytes]"
-    return text
+    try:
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                break
+            if kept < limit:
+                take = min(len(chunk), limit - kept)
+                chunks.append(chunk[:take])
+                kept += take
+                dropped += len(chunk) - take
+            else:
+                dropped += len(chunk)
+    finally:
+        stream.close()
+        text = b"".join(chunks).decode("utf-8", errors="replace")
+        if dropped > 0:
+            text = f"{text}\n... [truncated {dropped} bytes]"
+        out.append(text)
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    elif proc.poll() is None:
+        proc.kill()
 
 
 def _clean_local_env(workspace: Path) -> dict[str, str]:
@@ -138,6 +151,53 @@ class LocalShell:
             raise ToolError(f"cwd is not a directory: {rel_cwd}")
         return target
 
+    def _run_sync(self, command: str, target_cwd: Path, clamped_timeout: float) -> ExecResult:
+        popen_kwargs: dict = {
+            "cwd": str(target_cwd),
+            "env": _clean_local_env(self._root),
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+        }
+        if os.name == "posix":
+            popen_kwargs["start_new_session"] = True
+
+        proc = subprocess.Popen([*self._shell_argv, command], **popen_kwargs)
+        stdout_box: list[str] = []
+        stderr_box: list[str] = []
+        t_out = threading.Thread(
+            target=_drain_stream_bounded,
+            args=(proc.stdout, self._max_output_bytes, stdout_box),
+            daemon=True,
+        )
+        t_err = threading.Thread(
+            target=_drain_stream_bounded,
+            args=(proc.stderr, self._max_output_bytes, stderr_box),
+            daemon=True,
+        )
+        t_out.start()
+        t_err.start()
+
+        timed_out = False
+        try:
+            exit_code = proc.wait(timeout=clamped_timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            exit_code = -1
+        finally:
+            _kill_group(proc)
+            if proc.poll() is None:
+                proc.wait()
+
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        return ExecResult(
+            exit_code=exit_code,
+            stdout=stdout_box[0] if stdout_box else "",
+            stderr=stderr_box[0] if stderr_box else "",
+            timed_out=timed_out,
+        )
+
     async def run(
         self, command: str, cwd: str = ".", timeout: float = DEFAULT_SHELL_TIMEOUT
     ) -> ExecResult:
@@ -148,42 +208,7 @@ class LocalShell:
         if not math.isfinite(parsed_timeout):
             raise ToolError("timeout must be a finite number")
         clamped_timeout = max(0.5, min(self._max_timeout, parsed_timeout))
-
-        popen_kwargs: dict = {
-            "cwd": str(target_cwd),
-            "env": _clean_local_env(self._root),
-            "stdin": asyncio.subprocess.DEVNULL,
-            "stdout": asyncio.subprocess.PIPE,
-            "stderr": asyncio.subprocess.PIPE,
-        }
-        if os.name == "posix":
-            popen_kwargs["start_new_session"] = True
-
-        proc = await asyncio.create_subprocess_exec(*self._shell_argv, command, **popen_kwargs)
-        stdout_task = asyncio.create_task(
-            _read_stream_bounded(proc.stdout, self._max_output_bytes)
-        )
-        stderr_task = asyncio.create_task(
-            _read_stream_bounded(proc.stderr, self._max_output_bytes)
-        )
-
-        timed_out = False
-        try:
-            exit_code = await asyncio.wait_for(proc.wait(), timeout=clamped_timeout)
-        except TimeoutError:
-            timed_out = True
-            if os.name == "posix":
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            else:
-                proc.kill()
-            await proc.wait()
-            exit_code = -1
-
-        stdout, stderr = await asyncio.gather(stdout_task, stderr_task)
-        return ExecResult(exit_code=exit_code, stdout=stdout, stderr=stderr, timed_out=timed_out)
+        return await asyncio.to_thread(self._run_sync, command, target_cwd, clamped_timeout)
 
     async def info(self) -> dict:
         return {

@@ -29,6 +29,10 @@ MAX_REQUEST_BYTES = 65_536
 MAX_OUTPUT_BYTES = 65_536
 MAX_CONCURRENT_EXECS = max(1, int(os.environ.get("SANDBOX_MAX_CONCURRENT", "4")))
 MAX_FILE_BYTES = max(1_048_576, int(os.environ.get("SANDBOX_MAX_FILE_BYTES", str(50 * 1024 * 1024))))
+MAX_WORKSPACE_BYTES = max(
+    1_048_576,
+    int(os.environ.get("SANDBOX_MAX_WORKSPACE_BYTES", str(256 * 1024 * 1024))),
+)
 PR_SET_DUMPABLE = 4
 
 SAFE_ENV_PATH = "/usr/local/bin:/usr/bin:/bin"
@@ -75,6 +79,35 @@ def _clean_env(workspace: Path) -> dict[str, str]:
     }
 
 
+def _kill_process_group(pid: int) -> None:
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def _workspace_size_bytes(root: Path) -> int:
+    total = 0
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
 def _drain_bounded(stream, limit: int, out: list) -> None:
     chunks: list[bytes] = []
     kept = 0
@@ -93,10 +126,10 @@ def _drain_bounded(stream, limit: int, out: list) -> None:
                 dropped += len(chunk)
     finally:
         stream.close()
-    text = b"".join(chunks).decode("utf-8", errors="replace")
-    if dropped > 0:
-        text = f"{text}\n... [truncated {dropped} bytes]"
-    out.append(text)
+        text = b"".join(chunks).decode("utf-8", errors="replace")
+        if dropped > 0:
+            text = f"{text}\n... [truncated {dropped} bytes]"
+        out.append(text)
 
 
 def execute_command(
@@ -105,6 +138,7 @@ def execute_command(
     timeout: float = DEFAULT_TIMEOUT,
     workspace: Path | None = None,
     max_output_bytes: int = MAX_OUTPUT_BYTES,
+    max_workspace_bytes: int = MAX_WORKSPACE_BYTES,
 ) -> dict:
     if not isinstance(command, str) or not command.strip():
         raise ValueError("command must be a non-empty string")
@@ -124,6 +158,7 @@ def execute_command(
         raise ValueError("timeout must be a finite number")
     clamped_timeout = max(0.5, min(MAX_TIMEOUT, parsed_timeout))
 
+    initial_bytes = _workspace_size_bytes(root)
     proc = subprocess.Popen(
         _shell_argv(command),
         cwd=str(target_cwd),
@@ -145,25 +180,51 @@ def execute_command(
     t_out.start()
     t_err.start()
 
+    stop_monitor = threading.Event()
+    quota_exceeded = [False]
+
+    def _watch_quota() -> None:
+        while not stop_monitor.wait(0.05):
+            used = _workspace_size_bytes(root)
+            if used > max_workspace_bytes and used > initial_bytes:
+                quota_exceeded[0] = True
+                _kill_process_group(proc.pid)
+                return
+
+    t_quota = threading.Thread(target=_watch_quota, daemon=True)
+    t_quota.start()
+
     timed_out = False
     try:
         exit_code = proc.wait(timeout=clamped_timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.wait()
         exit_code = -1
+    finally:
+        stop_monitor.set()
+        _kill_process_group(proc.pid)
+        if proc.poll() is None:
+            proc.wait()
 
+    t_quota.join(timeout=1.0)
     t_out.join(timeout=2.0)
     t_err.join(timeout=2.0)
+
+    if not quota_exceeded[0]:
+        final_bytes = _workspace_size_bytes(root)
+        if final_bytes > max_workspace_bytes and final_bytes > initial_bytes:
+            quota_exceeded[0] = True
+
+    stderr = stderr_box[0] if stderr_box else ""
+    if quota_exceeded[0]:
+        exit_code = -1
+        note = f"workspace quota exceeded (limit {max_workspace_bytes} bytes)"
+        stderr = f"{stderr}\n{note}" if stderr else note
 
     return {
         "exit_code": exit_code,
         "stdout": stdout_box[0] if stdout_box else "",
-        "stderr": stderr_box[0] if stderr_box else "",
+        "stderr": stderr,
         "timed_out": timed_out,
     }
 

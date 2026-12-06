@@ -250,3 +250,18 @@ def test_workspace_enforces_max_file_bytes(tmp_path):
     ws.write_file("grow.txt", "hello world")
     with pytest.raises(ToolError, match="too large"):
         ws.edit_file("grow.txt", "hello", "b" * 40)
+
+
+def test_workspace_enforces_total_workspace_quota(tmp_path):
+    ws = Workspace(tmp_path, max_file_bytes=100, max_workspace_bytes=50)
+    ws.write_file("a.txt", "x" * 30)
+
+    with pytest.raises(ToolError, match="workspace quota exceeded"):
+        ws.write_file("b.txt", "y" * 25)
+
+    ws.write_file("b.txt", "y" * 15)
+    with pytest.raises(ToolError, match="workspace quota exceeded"):
+        ws.edit_file("b.txt", "y" * 15, "z" * 25)
+
+    ws.write_file("a.txt", "small")
+    assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "small"

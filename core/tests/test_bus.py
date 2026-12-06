@@ -121,14 +121,54 @@ def test_on_task_publishes_reply_with_child_trace_and_acks():
     assert msg.acked is True
     assert msg.nacked is None
     published = ch.exchanges[REPLIES_EXCHANGE].published
+    assert len(published) == 2
+
+    user_out, rk0 = published[0]
+    ans_out, rk1 = published[1]
+    assert rk0 == ""
+    assert rk1 == ""
+    assert user_out.content_type == "application/json"
+    assert ans_out.content_type == "application/json"
+    assert user_out.headers["traceparent"].split("-")[1] == PARENT_TRACE.split("-")[1]
+    assert ans_out.headers["traceparent"].split("-")[1] == PARENT_TRACE.split("-")[1]
+
+    user_body = json.loads(user_out.body)
+    assert user_body["type"] == "user_message"
+    assert user_body["origin"] == "telegram"
+    assert user_body["text"] == "привет"
+
+    ans_body = json.loads(ans_out.body)
+    assert ans_body["type"] == "answer"
+    assert ans_body["origin"] == "telegram"
+    assert ans_body["text"] == "ответ"
+
+
+def test_on_task_web_does_not_publish_user_message():
+    bus, ch = _make_bus()
+    web_payload = json.dumps(
+        {
+            "v": 1,
+            "task_id": "7b0c1f2e-4a53-4d1e-9a7e-1c2d3e4f5a6b",
+            "user_id": 123,
+            "source": "web",
+            "text": "привет с веба",
+            "created_at": "2026-12-02T12:00:00Z",
+        }
+    ).encode()
+    msg = FakeMessage(body=web_payload, headers={"traceparent": PARENT_TRACE})
+
+    async def handler(task: Task):
+        return Reply.answer(task, "ответ вебу")
+
+    asyncio.run(bus._on_task(handler, msg))
+
+    assert msg.acked is True
+    published = ch.exchanges[REPLIES_EXCHANGE].published
     assert len(published) == 1
-    out_msg, routing_key = published[0]
-    assert routing_key == ""
-    assert out_msg.content_type == "application/json"
-    assert out_msg.headers["traceparent"].split("-")[1] == PARENT_TRACE.split("-")[1]
-    body = json.loads(out_msg.body)
+    body = json.loads(published[0][0].body)
     assert body["type"] == "answer"
-    assert body["text"] == "ответ"
+    assert body["origin"] == "web"
+    assert body["text"] == "ответ вебу"
 
 
 def test_on_task_dedup_none_acks_without_publish():

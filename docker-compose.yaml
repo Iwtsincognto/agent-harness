@@ -16,16 +16,72 @@ services:
       timeout: 5s
       retries: 10
 
+  jaeger:
+    image: jaegertracing/jaeger:2.20.0
+    ports:
+      # Jaeger UI
+      - "127.0.0.1:16686:16686"
+    networks:
+      - backend
+
+  loki:
+    image: grafana/loki:3.6.0
+    user: "0"
+    volumes:
+      - loki-data:/loki
+    networks:
+      - backend
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:13.3.1
+    ports:
+      # Grafana UI
+      - "127.0.0.1:3000:3000"
+    configs:
+      - source: grafana-datasources
+        target: /etc/grafana/provisioning/datasources/datasources.yaml
+      - source: grafana-dashboards-provider
+        target: /etc/grafana/provisioning/dashboards/dashboards.yaml
+      - source: grafana-dashboard-telegram-bot
+        target: /etc/grafana/dashboards/telegram-bot.json
+    volumes:
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - loki
+      - jaeger
+    networks:
+      - backend
+
+  otel-collector:
+    image: otel/opentelemetry-collector:0.157.0
+    configs:
+      - source: otel-collector
+        target: /etc/otelcol/config.yaml
+    depends_on:
+      - jaeger
+      - loki
+    networks:
+      - backend
+
   telegram-bot:
     build: ./bot
     depends_on:
       rabbitmq:
         condition: service_healthy
+      otel-collector:
+        condition: service_started
     environment:
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_USER: ${RABBITMQ_USER}
       RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD}
+      OTEL_SERVICE_NAME: telegram-bot
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_LOGS_EXPORTER: otlp
+      OTEL_METRICS_EXPORTER: none
+      OTEL_INSTRUMENTATION_OKHTTP_ENABLED: "false"
+      OTEL_INSTRUMENTATION_LOGBACK_APPENDER_EXPERIMENTAL_CAPTURE_KEY_VALUE_PAIR_ATTRIBUTES: "true"
     networks:
       - backend
     restart: unless-stopped
@@ -36,7 +92,7 @@ services:
     volumes:
       - ./core/litellm.config.yaml:/etc/litellm/config.yaml:ro
     environment:
-      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY is required}
       OPENAI_API_KEY: ${OPENAI_API_KEY}
     networks:
       - backend
@@ -44,6 +100,7 @@ services:
 
   sandbox-runner:
     build: ./sandbox
+    init: true
     user: "1000:1000"
     read_only: true
     cap_drop:
@@ -70,6 +127,7 @@ services:
     environment:
       SANDBOX_WORKSPACE: /workspace
       SANDBOX_TOKEN: ${SANDBOX_TOKEN:?SANDBOX_TOKEN is required}
+      SANDBOX_MAX_WORKSPACE_BYTES: "268435456"
     volumes:
       - agent_workspace:/workspace
     networks:
@@ -89,6 +147,7 @@ services:
 
   agent-core:
     build: ./core
+    init: true
     user: "1000:1000"
     read_only: true
     cap_drop:
@@ -118,9 +177,10 @@ services:
     environment:
       RABBITMQ_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq:5672/%2F
       LLM_BASE_URL: http://litellm:4000
-      LLM_API_KEY: ${LITELLM_MASTER_KEY}
+      LLM_API_KEY: ${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY is required}
       LLM_MODEL: ${LLM_MODEL:-main}
       AGENT_WORKSPACE: /workspace
+      AGENT_MAX_WORKSPACE_BYTES: "268435456"
       SANDBOX_URL: http://sandbox-runner:8090
       SANDBOX_TOKEN: ${SANDBOX_TOKEN:?SANDBOX_TOKEN is required}
     volumes:
@@ -130,11 +190,80 @@ services:
       - sandbox
     restart: unless-stopped
 
-volumes:
-  agent_workspace:
+configs:
+  otel-collector:
+    content: |
+      receivers:
+        otlp:
+          protocols:
+            http:
+              endpoint: 0.0.0.0:4318
+      exporters:
+        otlp/jaeger:
+          endpoint: jaeger:4317
+          tls:
+            insecure: true
+        otlphttp/loki:
+          endpoint: http://loki:3100/otlp
+      service:
+        pipelines:
+          traces:
+            receivers: [otlp]
+            exporters: [otlp/jaeger]
+          logs:
+            receivers: [otlp]
+            exporters: [otlphttp/loki]
+
+  grafana-datasources:
+    content: |
+      apiVersion: 1
+      datasources:
+        - name: Loki
+          uid: loki
+          type: loki
+          access: proxy
+          url: http://loki:3100
+          isDefault: true
+          jsonData:
+            derivedFields:
+              - name: trace_id
+                matcherType: label
+                matcherRegex: trace_id
+                url: "$${__value.raw}"
+                datasourceUid: jaeger
+                urlDisplayLabel: Открыть трейс
+        - name: Jaeger
+          uid: jaeger
+          type: jaeger
+          access: proxy
+          url: http://jaeger:16686
+          jsonData:
+            tracesToLogsV2:
+              datasourceUid: loki
+              filterByTraceID: false
+              customQuery: true
+              query: '{service_name=~".+"} | trace_id="$${__trace.traceId}"'
+
+  grafana-dashboards-provider:
+    content: |
+      apiVersion: 1
+      providers:
+        - name: default
+          type: file
+          allowUiUpdates: false
+          options:
+            path: /etc/grafana/dashboards
+
+  grafana-dashboard-telegram-bot:
+    file: ./infra/grafana/dashboards/telegram-bot.json
 
 networks:
   # контейнер с песочницей в эту сеть НЕ ПОМЕЩАЕМ!
   backend:
   sandbox:
     internal: true
+
+volumes:
+  grafana-data:
+  loki-data:
+  agent_workspace:

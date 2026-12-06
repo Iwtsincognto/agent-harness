@@ -76,6 +76,8 @@ class Bus:
         try:
             reply = await handler(task)
             if reply is not None:
+                if task.source == "telegram":
+                    await self.publish_reply(Reply.user_message(task), traceparent)
                 await self.publish_reply(reply, traceparent)
         except RetryLater as error:
             log.warning("task %s postponed: %s", task.task_id, error)

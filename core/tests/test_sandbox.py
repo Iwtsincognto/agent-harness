@@ -345,35 +345,45 @@ def test_sandbox_fail_closed_and_concurrency_limit(tmp_path, monkeypatch):
         monkeypatch.setattr(runner, "AUTH_TOKEN", "tok")
         monkeypatch.setattr(runner, "_EXEC_SEMAPHORE", threading.BoundedSemaphore(1))
 
+        started_event = threading.Event()
+        release_event = threading.Event()
+        orig_execute = runner.execute_command
+
+        def blocking_execute(*args, **kwargs):
+            if args and "slow" in args[0] or "slow" in str(kwargs.get("command", "")):
+                started_event.set()
+                release_event.wait(timeout=3.0)
+                return {"exit_code": 0, "stdout": "done\n", "stderr": "", "timed_out": False}
+            return orig_execute(*args, **kwargs)
+
+        monkeypatch.setattr(runner, "execute_command", blocking_execute)
+
         first_result = {}
 
         def run_slow():
             with httpx.Client(base_url=base, timeout=5.0) as slow_client:
                 resp = slow_client.post(
                     "/exec",
-                    json={"command": "sleep 0.4 && echo done", "timeout": 3.0},
+                    json={"command": "echo slow", "timeout": 3.0},
                     headers={"X-Sandbox-Token": "tok"},
                 )
                 first_result["status"] = resp.status_code
 
         bg = threading.Thread(target=run_slow)
         bg.start()
+        assert started_event.wait(timeout=3.0)
 
-        busy_seen = False
         with httpx.Client(base_url=base, timeout=5.0) as client:
-            for _ in range(20):
-                resp = client.post(
-                    "/exec",
-                    json={"command": "echo fast"},
-                    headers={"X-Sandbox-Token": "tok"},
-                )
-                if resp.status_code == 429:
-                    busy_seen = True
-                    break
-        bg.join(timeout=5.0)
+            busy = client.post(
+                "/exec",
+                json={"command": "echo fast"},
+                headers={"X-Sandbox-Token": "tok"},
+            )
+            assert busy.status_code == 429
 
+        release_event.set()
+        bg.join(timeout=5.0)
         assert first_result.get("status") == 200
-        assert busy_seen is True
 
         with httpx.Client(base_url=base, timeout=5.0) as client:
             after = client.post(
@@ -465,3 +475,90 @@ def test_seccomp_profile_is_valid_allowlist():
 
     socket_rules = [r for r in profile["syscalls"] if "socket" in r["names"]]
     assert {r["args"][0]["value"] for r in socket_rules} == {1, 2, 10}
+
+
+def _pid_is_dead(pid: int) -> bool:
+    import os
+
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.exists():
+        try:
+            text = stat_path.read_text(encoding="utf-8")
+            state = text[text.rfind(")") + 2]
+            return state == "Z"
+        except (OSError, IndexError):
+            return True
+    try:
+        os.kill(pid, 0)
+        return False
+    except ProcessLookupError:
+        return True
+
+
+def test_sandbox_runner_kills_background_processes_and_keeps_stdout(tmp_path):
+    import time
+
+    runner = _load_runner_module()
+    started = time.monotonic()
+    res = runner.execute_command(
+        "sleep 30 & echo $! > bg.pid; echo done",
+        timeout=5.0,
+        workspace=tmp_path,
+    )
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 2.0
+    assert res["exit_code"] == 0
+    assert res["timed_out"] is False
+    assert "done" in res["stdout"]
+
+    bg_pid = int((tmp_path / "bg.pid").read_text(encoding="utf-8").strip())
+    dead = False
+    for _ in range(20):
+        if _pid_is_dead(bg_pid):
+            dead = True
+            break
+        time.sleep(0.05)
+    assert dead is True
+
+
+def test_local_shell_kills_background_processes_and_keeps_stdout(tmp_path):
+    import time
+
+    shell = LocalShell(tmp_path)
+    started = time.monotonic()
+    res = asyncio.run(shell.run("sleep 30 & echo $! > bg.pid; echo done", timeout=5.0))
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 2.0
+    assert res.exit_code == 0
+    assert res.timed_out is False
+    assert "done" in res.stdout
+
+    bg_pid = int((tmp_path / "bg.pid").read_text(encoding="utf-8").strip())
+    dead = False
+    for _ in range(20):
+        if _pid_is_dead(bg_pid):
+            dead = True
+            break
+        time.sleep(0.05)
+    assert dead is True
+
+
+def test_sandbox_runner_enforces_workspace_quota(tmp_path):
+    runner = _load_runner_module()
+    res = runner.execute_command(
+        "python3 -c \"open('big.bin', 'wb').write(b'0' * 32768)\"",
+        workspace=tmp_path,
+        max_workspace_bytes=16_384,
+    )
+    assert res["exit_code"] == -1
+    assert "workspace quota exceeded" in res["stderr"]
+
+    cleanup = runner.execute_command(
+        "rm -f big.bin",
+        workspace=tmp_path,
+        max_workspace_bytes=16_384,
+    )
+    assert cleanup["exit_code"] == 0
+    assert not (tmp_path / "big.bin").exists()

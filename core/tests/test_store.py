@@ -27,3 +27,13 @@ def test_release_unknown_user_is_noop():
     store = Store()
     store.release(42)
     assert store.acquire(42)
+
+
+def test_mark_done_is_bounded():
+    store = Store(max_done=2)
+    store.mark_done("t1")
+    store.mark_done("t2")
+    store.mark_done("t3")
+    assert not store.is_done("t1")
+    assert store.is_done("t2")
+    assert store.is_done("t3")
