@@ -3,11 +3,11 @@ import json
 
 import httpx
 import pytest
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
 from core import main
-from core.mcp import McpHttpClient, McpTool, register_mcp_tools
+from core.mcp import McpHttpClient, McpTool, mcp_user_context, register_mcp_tools
 from core.tools import ToolError, ToolRegistry
 
 URL = "http://mcp-server:8080/mcp"
@@ -113,7 +113,12 @@ def test_tavily_and_local_mcp_clients(monkeypatch, local_available):
     tavily_url = "https://mcp.tavily.com/mcp/"
     tavily_methods = []
 
-    def client_for(url, *, bearer_token=""):
+    def client_for(url, *, bearer_token="", forward_user_id=False):
+        if url == URL:
+            assert forward_user_id is True
+        else:
+            assert forward_user_id is False
+
         async def handle(request):
             if url == URL:
                 assert request.url == httpx.URL(URL)
@@ -126,7 +131,12 @@ def test_tavily_and_local_mcp_clients(monkeypatch, local_available):
             tavily_methods.append(json.loads(request.content)["method"])
             return await tavily_app.handle_async_request(request)
 
-        return McpHttpClient(url, bearer_token=bearer_token, transport=httpx.MockTransport(handle))
+        return McpHttpClient(
+            url,
+            bearer_token=bearer_token,
+            forward_user_id=forward_user_id,
+            transport=httpx.MockTransport(handle),
+        )
 
     monkeypatch.setenv("MCP_SERVER_URL", URL)
     monkeypatch.setenv("TAVILY_API_KEY", "test-key")
@@ -311,5 +321,38 @@ def test_mcp_filters_allowed_names_before_aliasing():
 
         assert [schema["function"]["name"] for schema in registry.schemas()] == ["mcp_web_search"]
         assert await registry.execute("mcp_web_search", "{}") == "web.search"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("forward_user_id", [True, False])
+def test_mcp_forwards_user_id_meta_only_when_enabled(forward_user_id):
+    server = _server()
+
+    @server.tool()
+    def whoami(ctx: Context) -> dict:
+        meta = ctx.request_context.meta
+        user_id = getattr(meta, "user_id", None) if meta is not None else None
+        return {"user_id": user_id}
+
+    async def run() -> None:
+        app = server.streamable_http_app()
+        client = McpHttpClient(
+            URL,
+            forward_user_id=forward_user_id,
+            transport=httpx.ASGITransport(app=app),
+        )
+        registry = ToolRegistry()
+        try:
+            async with server.session_manager.run():
+                await register_mcp_tools(registry, client)
+                (schema,) = registry.schemas()
+                assert "user_id" not in schema["function"]["parameters"].get("properties", {})
+                with mcp_user_context(4242):
+                    result = await registry.execute("mcp_whoami", "{}")
+                expected = 4242 if forward_user_id else None
+                assert json.loads(result) == {"user_id": expected}
+        finally:
+            await client.aclose()
 
     asyncio.run(run())

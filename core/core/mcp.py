@@ -1,8 +1,9 @@
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -22,6 +23,17 @@ from .tools import Tool, ToolError, ToolHandler, ToolRegistry
 log = logging.getLogger("mcp")
 MAX_ALIAS_SUFFIX_ATTEMPTS = 64
 MCP_REQUEST_TIMEOUT = 15.0
+
+_current_user_id: ContextVar[int | None] = ContextVar("mcp_current_user_id", default=None)
+
+
+@contextmanager
+def mcp_user_context(user_id: int) -> Iterator[None]:
+    token = _current_user_id.set(user_id)
+    try:
+        yield
+    finally:
+        _current_user_id.reset(token)
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,9 +64,11 @@ class McpHttpClient:
         url: str,
         *,
         bearer_token: str = "",
+        forward_user_id: bool = False,
         transport: httpx.AsyncBaseTransport | None = None,
     ):
         self._url = url
+        self._forward_user_id = forward_user_id
         headers = {"Authorization": f"Bearer {bearer_token}"} if bearer_token else None
         self._http = httpx.AsyncClient(
             headers=headers, transport=transport, timeout=MCP_REQUEST_TIMEOUT,
@@ -92,11 +106,17 @@ class McpHttpClient:
         return tools
 
     async def call_tool(self, name: str, arguments: dict) -> str:
+        meta: dict | None = None
+        if self._forward_user_id:
+            user_id = _current_user_id.get()
+            if user_id is not None:
+                meta = {"user_id": user_id}
+
         async with self._session() as session:
             # The SDK caches output schemas per session. Load the schema before executing the tool.
             async for page in _tool_pages(session):
                 if any(tool.name == name for tool in page.tools):
-                    result = await session.call_tool(name, arguments)
+                    result = await session.call_tool(name, arguments, meta=meta)
                     break
             else:
                 result = None

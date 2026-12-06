@@ -5,6 +5,7 @@ from .errors import RetryLater
 from .fs import Workspace, register_fs_tools
 from .history import ChatHistory, ChatMessage, Context
 from .llm import Gateway, GatewayError, chat_message_payload
+from .mcp import mcp_user_context
 from .memory import MEMORY_PROMPT, MemoryStore, register_memory_tools
 from .models import Reply, Task
 from .sandbox import ShellExecutor, register_shell_tools
@@ -167,25 +168,26 @@ class Agent:
             messages = await self._prepare_messages(task, system_prompt, schemas)
 
             answer = ""
-            for step in range(self._max_steps):
-                response = await self._gateway.chat(messages, tools=schemas)
-                if not response.tool_calls:
-                    answer = response.content
-                    break
-                messages.append(response.to_message())
-                for call in response.tool_calls:
-                    log.info("task %s step %d tool %s", task.task_id, step + 1, call.name)
-                    result = await registry.execute(call.name, call.arguments)
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": call.id,
-                            "content": result,
-                        }
-                    )
-            else:
-                final = await self._gateway.chat(messages, tools=None)
-                answer = final.content or MAX_STEPS_MESSAGE
+            with mcp_user_context(task.user_id):
+                for step in range(self._max_steps):
+                    response = await self._gateway.chat(messages, tools=schemas)
+                    if not response.tool_calls:
+                        answer = response.content
+                        break
+                    messages.append(response.to_message())
+                    for call in response.tool_calls:
+                        log.info("task %s step %d tool %s", task.task_id, step + 1, call.name)
+                        result = await registry.execute(call.name, call.arguments)
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call.id,
+                                "content": result,
+                            }
+                        )
+                else:
+                    final = await self._gateway.chat(messages, tools=None)
+                    answer = final.content or MAX_STEPS_MESSAGE
 
             reply = Reply.answer(task, answer or "модель вернула пустой ответ")
             return await self._history.save_turn(task, reply)

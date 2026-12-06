@@ -93,6 +93,7 @@ services:
       POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
       LITELLM_POSTGRES_PASSWORD: ${LITELLM_POSTGRES_PASSWORD:?LITELLM_POSTGRES_PASSWORD is required}
       CORE_POSTGRES_PASSWORD: ${CORE_POSTGRES_PASSWORD:?CORE_POSTGRES_PASSWORD is required}
+      MCP_POSTGRES_PASSWORD: ${MCP_POSTGRES_PASSWORD:?MCP_POSTGRES_PASSWORD is required}
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./infra/postgres/init-databases.sql:/docker-entrypoint-initdb.d/init-databases.sql:ro
@@ -101,8 +102,8 @@ services:
     healthcheck:
       test: >-
         PGPASSWORD="$$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U postgres -d postgres -Atqc
-        "SELECT count(*) FROM pg_database WHERE datname IN ('litellm', 'agent_core')"
-        | grep -qx 2
+        "SELECT count(*) FROM pg_database WHERE datname IN ('litellm', 'agent_core', 'mcp_server')"
+        | grep -qx 3
       interval: 5s
       timeout: 5s
       retries: 10
@@ -202,11 +203,51 @@ services:
     networks:
       - backend
 
+  mcp-migrate:
+    image: migrate/migrate:v4.20.1
+    command:
+      - -path
+      - /migrations
+      - -database
+      - postgres://mcp_server@postgres:5432/mcp_server?sslmode=disable
+      - up
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: ${MCP_POSTGRES_PASSWORD:?MCP_POSTGRES_PASSWORD is required}
+    volumes:
+      - ./mcp_server/migrations:/migrations:ro
+    networks:
+      - backend
+
   mcp-server:
     build: ./mcp_server
+    init: true
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 0.5
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    depends_on:
+      mcp-migrate:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
     environment:
       ICS_URL: ${MCP_ICS_URL:-}
       ICS_TIMEZONE: ${MCP_ICS_TIMEZONE:-UTC}
+      MCP_DATABASE_URL: postgresql://mcp_server:${MCP_POSTGRES_PASSWORD}@postgres:5432/mcp_server
+      RABBITMQ_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq:5672/%2F
+      SCHEDULER_TIMEZONE: ${MCP_SCHEDULER_TIMEZONE:-${MCP_ICS_TIMEZONE:-UTC}}
+      SCHEDULER_POLL_INTERVAL: ${MCP_SCHEDULER_POLL_INTERVAL:-2}
     networks:
       - backend
     healthcheck:
